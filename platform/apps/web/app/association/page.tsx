@@ -9,7 +9,7 @@ import { LoadingState, ErrorState } from '../components/States';
 import { actionLabel } from '../lib/action-labels';
 import type { InformationRequest } from '../lib/beneficiary-workspace';
 import { AssociationActionCard } from './action-card';
-import { associationNextAction, hasCompletedBeneficiaryUpload, isSupplierBidOpen, type AssociationCounts } from './next-action';
+import { associationNextAction, associationProjectStage, hasCompletedBeneficiaryUpload, type AssociationCounts } from './next-action';
 
 /**
  * لوحة تحكم ASSOCIATION — منقولة حرفيًا (البنية/التسلسل البصري) من
@@ -45,7 +45,7 @@ export default function AssociationDashboardPage() {
         setStage(result.participationStatus);
         setAssociationName(result.associationName);
         setCovenantCompleted(result.covenantCompleted === true);
-        if (result.covenantCompleted && isSupplierBidOpen() && hasCompletedBeneficiaryUpload(result.counts)) {
+        if (associationProjectStage(result.participationStatus, result.covenantCompleted) && hasCompletedBeneficiaryUpload(result.counts)) {
           // Keep the existing action if the inbox cannot confirm there is no open request.
           void apiFetch<InformationRequest[]>('/beneficiary-workspace/information', { signal })
             .then((requests) => {
@@ -62,6 +62,7 @@ export default function AssociationDashboardPage() {
 
   if (guardLoading || !user) return <LoadingState label="جارٍ فتح بوابة الجمعية…" />;
   const nextAction = counts ? associationNextAction(counts, stage, associationName, covenantCompleted, informationStatus) : null;
+  const projectStage = associationProjectStage(stage, covenantCompleted);
 
   const queues = counts
     ? [
@@ -91,7 +92,7 @@ export default function AssociationDashboardPage() {
       {!counts && !error && <LoadingState />}
       {counts && (
         <>
-          {nextAction && <AssociationActionCard action={nextAction} />}
+          {nextAction && <AssociationActionCard action={nextAction} projectStage={projectStage} />}
           <div className="zad-section-head2">
             <div className="zad-framed-title2"><div className="zad-rule2" /><h2>المؤشرات الرئيسية</h2></div>
           </div>

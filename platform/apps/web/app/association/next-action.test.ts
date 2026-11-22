@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 // @ts-ignore Node test runner requires the explicit source extension.
-import { associationNextAction, type AssociationCounts } from './next-action.ts';
+import { associationNextAction, associationProjectStage, type AssociationCounts } from './next-action.ts';
 
 test('CSV fallback template cannot accidentally create an example beneficiary', () => {
   const source = readFileSync(new URL('../lib/beneficiary-import.tsx', import.meta.url), 'utf8');
@@ -72,4 +72,16 @@ test('the bid card only replaces an action for a fully uploaded, eligible associ
   assert.match(associationNextAction(submitted, 'ACTIVE', 'جمعية تجربة', true, 'pending', deadline - 1).title, /استكمال/);
   assert.match(associationNextAction({ ...submitted, beneficiaryLimit: 51 }, 'ACTIVE', 'جمعية تجربة', true, 'clear', deadline - 1).title, /إضافة/);
   assert.match(associationNextAction({ ...submitted, receiptsAwaitingConfirmation: 1 }, 'ACTIVE', 'جمعية تجربة', true, 'clear', deadline - 1).title, /استلام/);
+});
+
+test('an empty association sees the shared bidding stage and retains its own upload task', () => {
+  const now = Date.parse('2026-11-22T12:00:00+03:00');
+  const stage = associationProjectStage('ACTIVE', true, now);
+  const action = associationNextAction(empty, 'ACTIVE', 'جمعية تجربة', true, undefined, now);
+  assert.equal(stage?.title, 'استقبال عروض الموردين');
+  assert.equal(stage?.owner, 'جمعية الزاد');
+  assert.equal(action.kind, 'task');
+  assert.equal(action.href, '/association/beneficiaries');
+  assert.equal(action.owner, 'جمعية تجربة');
+  assert.equal(associationProjectStage('CLOSED', true, now), null);
 });

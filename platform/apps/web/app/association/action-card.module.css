@@ -9,7 +9,7 @@
   text-align: start;
 }
 
-.card :is(h2, h3, p, dl, dd) { margin: 0; }
+.card :is(h2, h3, h4, p, dl, dd) { margin: 0; }
 
 .header {
   display: flex;
@@ -75,6 +75,11 @@
 .owner { padding-top: 10px; }
 .owner dd { color: #511026; }
 .card .detail { margin-block: 12px; color: #5f4a55; font-size: 16px; line-height: 1.65; }
+.localAction {
+  padding: 15px 25px;
+  border-bottom: 1px solid var(--line);
+}
+.localAction h4 { margin-top: 5px; font-size: 20px; line-height: 1.45; color: var(--ink); }
 .previous { padding: 12px 25px; }
 
 .card dl > div {
@@ -108,7 +113,7 @@
 .card dd { font-size: 18px; font-weight: 800; line-height: 1.45; }
 
 @media (max-width: 480px) {
-  .header, .requirement, .stage, .previous { padding-inline: 16px; }
+  .header, .requirement, .stage, .localAction, .previous { padding-inline: 16px; }
   .header { gap: 10px; }
   .headerIcon { flex-basis: 36px; height: 36px; }
   .header h2 { font-size: 22px; }

@@ -16,6 +16,13 @@ export function hasCompletedBeneficiaryUpload(counts: AssociationCounts): boolea
   return counts.beneficiariesTotal > 0 && counts.beneficiariesTotal >= (counts.beneficiaryLimit ?? 50);
 }
 
+export function associationProjectStage(stage?: string | null, covenantCompleted = false, now?: number) {
+  if (covenantCompleted && (stage === 'ACTIVE' || stage === 'EXECUTING') && isSupplierBidOpen(now)) {
+    return { title: 'استقبال عروض الموردين', owner: 'جمعية الزاد' };
+  }
+  return null;
+}
+
 export function associationNextAction(
   c: AssociationCounts,
   stage?: string | null,
@@ -36,11 +43,11 @@ export function associationNextAction(
   if (c.deliveriesPendingApproval) return action('مراجعة إثباتات التسليم', 'توجد تسليمات تنتظر مراجعة الجمعية.', 'مراجعة التسليمات', '/association/deliveries?status=PENDING_DELIVERY_APPROVAL');
   if (informationStatus === 'pending') return action('استكمال بيانات المستفيدين', 'يوجد طلب استكمال ينتظر رد جمعيتكم.', 'عرض طلبات الاستكمال', '/association/beneficiaries');
   if (c.beneficiariesTotal < limit && !c.devicesAllocated && !c.devicesWithDelegate && !c.devicesDelivered) return action('إضافة المستفيدين واحتياجاتهم', `أضيفوا ${limit} أسرة بترتيب الحاجة، عبر Excel أو الإدخال اليدوي. أُضيف ${c.beneficiariesTotal} من ${limit}؛ الأسر والاحتياجات المرفوعة ستخضع للدراسة.`, 'إضافة المستفيدين', '/association/beneficiaries');
-  if (informationStatus === 'clear' && (stage === 'ACTIVE' || stage === 'EXECUTING') && covenantCompleted
+  const projectStage = associationProjectStage(stage, covenantCompleted, now);
+  if (informationStatus === 'clear' && projectStage
     && hasCompletedBeneficiaryUpload(c) && (c.beneficiariesPendingReview || c.beneficiariesApproved)
-    && !c.devicesAllocated && !c.devicesWithDelegate && !c.devicesDelivered && !c.deliveriesDeferred
-    && isSupplierBidOpen(now)) {
-    return { kind: 'supplierBid' as const, title: 'استقبال عروض الموردين', owner: 'جمعية الزاد', completed };
+    && !c.devicesAllocated && !c.devicesWithDelegate && !c.devicesDelivered && !c.deliveriesDeferred) {
+    return { kind: 'supplierBid' as const, ...projectStage, completed };
   }
   if (!c.beneficiariesApproved && c.beneficiariesPendingReview) return action('بانتظار مراجعة المستفيدين', 'بيانات المستفيدين قيد مراجعة جمعية الزاد؛ يمكنكم متابعة القائمة وإكمالها.', 'متابعة المستفيدين', '/association/beneficiaries?reviewStatus=UNDER_REVIEW', 'جمعية الزاد');
   if (!c.beneficiariesApproved && c.beneficiariesRejected) return action('مراجعة نتائج المستفيدين', 'اطلعوا على أسباب الرفض، وتواصلوا مع إدارة المشروع عند الحاجة.', 'عرض النتائج', '/association/beneficiaries?reviewStatus=REJECTED');
