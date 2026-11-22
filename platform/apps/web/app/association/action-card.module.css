@@ -1,0 +1,118 @@
+.card {
+  margin-block: 18px 8px;
+  overflow: hidden;
+  border: 1px solid var(--line-strong);
+  border-radius: 18px;
+  background: var(--paper-raised);
+  color: var(--ink);
+  box-shadow: var(--shadow-sm);
+  text-align: start;
+}
+
+.card :is(h2, h3, p, dl, dd) { margin: 0; }
+
+.header {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 19px 25px;
+  background: linear-gradient(110deg, #511026, #701433);
+  color: #fff;
+}
+
+.headerIcon {
+  display: grid;
+  flex: 0 0 44px;
+  height: 44px;
+  place-items: center;
+  border: 1px solid #ffffff55;
+  border-radius: 11px;
+  background: #ffffff12;
+}
+
+.header h2 { color: inherit; font-size: 24px; font-weight: 800; line-height: 1.35; }
+.header p { margin-top: 3px; color: #f8e5ee; font-size: 14px; line-height: 1.55; }
+
+.requirement {
+  padding: 12px 25px;
+  border-bottom: 1px solid var(--line);
+  background: #fff5e5;
+  color: #553615;
+}
+
+.stage {
+  padding: 20px 25px;
+  border-bottom: 1px solid var(--line);
+  background: #f8eef2;
+}
+
+.stageLabel {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #701433;
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.45;
+}
+
+.stageLabel::before {
+  content: '';
+  flex: 0 0 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.stage h3 {
+  margin-block: 6px 4px;
+  color: #511026;
+  font-size: clamp(23px, 4.3vw, 32px);
+  font-weight: 800;
+  line-height: 1.35;
+}
+
+.owner { padding-top: 10px; }
+.owner dd { color: #511026; }
+.card .detail { margin-block: 12px; color: #5f4a55; font-size: 16px; line-height: 1.65; }
+.previous { padding: 12px 25px; }
+
+.card dl > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 22px;
+  row-gap: 4px;
+}
+
+.card dt {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.45;
+}
+
+.card dt svg {
+  flex: 0 0 26px;
+  padding: 5px;
+  width: 26px;
+  height: 26px;
+}
+
+.owner dt svg, .previous dt svg { border-radius: 50%; }
+.owner dt svg { background: #f5e9ee; color: #701433; }
+.previous dt svg { background: #eaf3ee; color: #22583e; }
+
+.card dd { font-size: 18px; font-weight: 800; line-height: 1.45; }
+
+@media (max-width: 480px) {
+  .header, .requirement, .stage, .previous { padding-inline: 16px; }
+  .header { gap: 10px; }
+  .headerIcon { flex-basis: 36px; height: 36px; }
+  .header h2 { font-size: 22px; }
+  .header p { font-size: 13px; }
+  .card dl > div { display: grid; grid-template-columns: minmax(0, 1fr); }
+  .card dd { padding-inline-start: 35px; font-size: 17px; }
+}

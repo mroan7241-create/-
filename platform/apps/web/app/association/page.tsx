@@ -7,7 +7,9 @@ import { useRoleGuard } from '../lib/use-role-guard';
 import { AppShell } from '../components/AppShell';
 import { LoadingState, ErrorState } from '../components/States';
 import { actionLabel } from '../lib/action-labels';
-import { associationNextAction, type AssociationCounts } from './next-action';
+import type { InformationRequest } from '../lib/beneficiary-workspace';
+import { AssociationActionCard } from './action-card';
+import { associationNextAction, hasCompletedBeneficiaryUpload, isSupplierBidOpen, type AssociationCounts } from './next-action';
 
 /**
  * لوحة تحكم ASSOCIATION — منقولة حرفيًا (البنية/التسلسل البصري) من
@@ -25,27 +27,41 @@ export default function AssociationDashboardPage() {
   const [stage, setStage] = useState<string | null>(null);
   const [associationName, setAssociationName] = useState<string | null>(null);
   const [covenantCompleted, setCovenantCompleted] = useState(false);
+  const [informationStatus, setInformationStatus] = useState<'clear' | 'pending'>();
   const [error, setError] = useState<string | null>(null);
   const [latestOps, setLatestOps] = useState<AuditLogEntry[] | null>(null);
 
   useEffect(() => {
     if (!user) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    setInformationStatus(undefined);
     (async () => {
       try {
-        const result = await apiFetch<{ counts: AssociationCounts; recentOperations: AuditLogEntry[]; participationStatus: string | null; associationName: string | null; covenantCompleted: boolean }>('/dashboard/association');
+        const result = await apiFetch<{ counts: AssociationCounts; recentOperations: AuditLogEntry[]; participationStatus: string | null; associationName: string | null; covenantCompleted: boolean }>('/dashboard/association', { signal });
+        if (signal.aborted) return;
         setCounts(result.counts);
         setLatestOps(result.recentOperations);
         setStage(result.participationStatus);
         setAssociationName(result.associationName);
         setCovenantCompleted(result.covenantCompleted === true);
+        if (result.covenantCompleted && isSupplierBidOpen() && hasCompletedBeneficiaryUpload(result.counts)) {
+          // Keep the existing action if the inbox cannot confirm there is no open request.
+          void apiFetch<InformationRequest[]>('/beneficiary-workspace/information', { signal })
+            .then((requests) => {
+              if (!signal.aborted) setInformationStatus(requests.some((request) => request.status === 'OPEN') ? 'pending' : 'clear');
+            })
+            .catch(() => {});
+        }
       } catch {
-        setError('تعذّر تحميل بيانات لوحة التحكم.');
+        if (!signal.aborted) setError('تعذّر تحميل بيانات لوحة التحكم.');
       }
     })();
+    return () => controller.abort();
   }, [user]);
 
   if (guardLoading || !user) return <LoadingState label="جارٍ فتح بوابة الجمعية…" />;
-  const nextAction = counts ? associationNextAction(counts, stage, associationName, covenantCompleted) : null;
+  const nextAction = counts ? associationNextAction(counts, stage, associationName, covenantCompleted, informationStatus) : null;
 
   const queues = counts
     ? [
@@ -75,13 +91,7 @@ export default function AssociationDashboardPage() {
       {!counts && !error && <LoadingState />}
       {counts && (
         <>
-          {nextAction && <section className="zad-action-hero2" aria-labelledby="association-next-action" style={{ marginTop: 18 }}>
-            <p style={{ fontSize: 18, color: '#3b2530' }}><strong>الإجراء المكتمل:</strong> {nextAction.completed}</p>
-            <h2 id="association-next-action" style={{ fontSize: 'clamp(22px, 2.4vw, 28px)', lineHeight: 1.6 }}>الإجراء المطلوب: {nextAction.title}</h2>
-            <p style={{ fontSize: 19, color: '#3b2530' }}><strong>المسؤول عن التنفيذ:</strong> {nextAction.owner}</p>
-            <p style={{ fontSize: 17, lineHeight: 1.8 }}>{nextAction.detail}</p>
-            <Link href={nextAction.href} className="association-primary-action">{nextAction.label}</Link>
-          </section>}
+          {nextAction && <AssociationActionCard action={nextAction} />}
           <div className="zad-section-head2">
             <div className="zad-framed-title2"><div className="zad-rule2" /><h2>المؤشرات الرئيسية</h2></div>
           </div>
@@ -107,7 +117,7 @@ export default function AssociationDashboardPage() {
                   </span>
                 </a>
               ))}
-              {queues.length === 0 && <p>لا توجد حالات تشغيلية إضافية؛ راجعوا الخطوة المطلوبة أعلاه.</p>}
+              {queues.length === 0 && <p>لا توجد حالات تشغيلية إضافية.</p>}
             </div>
           </div>
 
