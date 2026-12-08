@@ -7,6 +7,8 @@ import { Roles } from '../auth/decorators/roles.decorator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import type { AuthContext } from '../auth/auth.types';
 import { BeneficiariesService } from './beneficiaries.service';
+import { IsIn, IsISO8601, IsLatitude, IsLongitude, IsNumber, IsString, IsUUID, MaxLength, ValidateIf } from 'class-validator';
+import { LOCATION_FILE_LIMIT } from './delivery-location.util';
 import { XLSX_MAX_BYTES, generateXlsxTemplate } from './xlsx-import.util';
 import {
   BulkReviewDto,
@@ -20,6 +22,32 @@ import {
   UpdateBeneficiaryLocationDto,
 } from './dto/beneficiary.dto';
 import { PromoteReserveDto, ReplaceBeneficiaryDto, SetBeneficiaryListDto } from './dto/beneficiary-list.dto';
+
+class DeliveryLocationLinkDto {
+  @IsString()
+  @MaxLength(2048)
+  link!: string;
+}
+
+class SaveDeliveryLocationDto {
+  @IsNumber()
+  @IsLatitude()
+  lat!: number;
+
+  @IsNumber()
+  @IsLongitude()
+  lng!: number;
+
+  @IsIn(['MAP', 'IMPORT'])
+  source!: 'MAP' | 'IMPORT';
+
+  @IsUUID()
+  opId!: string;
+
+  @ValidateIf((_, value) => value !== null)
+  @IsISO8601()
+  version!: string | null;
+}
 
 /**
  * المستفيدون واحتياجاتهم — NODE-3.
@@ -50,6 +78,42 @@ export class BeneficiariesController {
   }
 
   // ترتيب المسارات: 'bulk-review'/'import'/'import/preview-xlsx' يجب أن تسبق ':id/...' حتى لا تُلتقَط كـid.
+  @Get('delivery-locations')
+  @Roles(AccountRole.ASSOCIATION)
+  listDeliveryLocations(@CurrentUser() ctx: AuthContext) {
+    return this.beneficiaries.listDeliveryLocations(ctx);
+  }
+
+  @Get('delivery-locations/template.xlsx')
+  @Roles(AccountRole.ASSOCIATION)
+  async downloadDeliveryLocations(@CurrentUser() ctx: AuthContext) {
+    return new StreamableFile(await this.beneficiaries.downloadDeliveryLocations(ctx), {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      disposition: 'attachment; filename="delivery-locations.xlsx"',
+    });
+  }
+
+  @Post('delivery-locations/preview')
+  @Roles(AccountRole.ASSOCIATION)
+  previewDeliveryLocation(@CurrentUser() ctx: AuthContext, @Body() dto: DeliveryLocationLinkDto) {
+    return this.beneficiaries.previewDeliveryLocation(ctx, dto.link);
+  }
+
+  @Post('delivery-locations/preview-xlsx')
+  @Roles(AccountRole.ASSOCIATION)
+  @UseInterceptors(FileFieldsInterceptor([{ name: 'file', maxCount: 1 }], { limits: { fileSize: LOCATION_FILE_LIMIT } }))
+  previewDeliveryLocationsFile(@CurrentUser() ctx: AuthContext, @UploadedFiles() files?: { file?: Express.Multer.File[] }) {
+    const file = files?.file?.[0];
+    if (!file?.buffer.length) throw new ApiError('LOCATION_FILE_REQUIRED', 'اختر ملف Excel أولًا', 400);
+    return this.beneficiaries.previewDeliveryLocationsFile(ctx, file.buffer);
+  }
+
+  @Patch('delivery-locations/:id')
+  @Roles(AccountRole.ASSOCIATION)
+  saveDeliveryLocation(@CurrentUser() ctx: AuthContext, @Param('id', ParseUUIDPipe) id: string, @Body() dto: SaveDeliveryLocationDto) {
+    return this.beneficiaries.saveDeliveryLocation(ctx, id, dto);
+  }
+
   @Post('import')
   @Roles(AccountRole.ADMIN, AccountRole.ASSOCIATION)
   @ApiOperation({

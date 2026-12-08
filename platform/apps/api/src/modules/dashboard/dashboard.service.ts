@@ -3,6 +3,7 @@ import { AccountRole, prisma } from '@alzad/db';
 import { authForbidden } from '../../common/api-error';
 import type { AuthContext } from '../auth/auth.types';
 import { adminApplicationScopeWhere, adminAssociationScopeWhere, adminAuditScopeWhere } from '../auth/admin-route-permissions';
+import { deliveryLocationCohort, locationCollectionOpen, locationTestAssociation } from '../beneficiaries/delivery-location.util';
 import { boundedReads } from '../../common/bounded-reads';
 
 @Injectable()
@@ -65,7 +66,7 @@ export class DashboardService {
       () => prisma.receiptBatch.count({ where: { associationId, status: 'AWAITING_ASSOCIATION_CONFIRMATION' } }),
       () => prisma.account.count({ where: { associationId, role: 'DELEGATE', archivedAt: null } }),
       () => prisma.auditLog.findMany({ where: { associationId }, orderBy: { createdAt: 'desc' }, take: 6, include: { actorAccount: { select: { name: true, role: true, publicCode: true } } } }),
-      () => prisma.projectParticipation.findUnique({ where: { associationId }, select: { status: true, association: { select: { name: true } }, agreements: { orderBy: { version: 'desc' }, take: 1, select: { status: true, fullyExecutedAt: true } } } }),
+      () => prisma.projectParticipation.findUnique({ where: { associationId }, select: { status: true, association: { select: { name: true, status: true, archivedAt: true } }, application: { select: { publicCode: true } }, agreements: { orderBy: { version: 'desc' }, take: 1, select: { status: true, fullyExecutedAt: true } } } }),
     ]);
     const beneficiariesTotal = beneficiaries.reduce((sum, row) => sum + groupedCount(row), 0);
     const beneficiariesPendingReview = groupedCount(beneficiaries.find(row => row.reviewStatus === 'UNDER_REVIEW'));
@@ -77,8 +78,18 @@ export class DashboardService {
     const deliveriesPendingApproval = groupedCount(deliveries.find(row => row.status === 'PENDING_DELIVERY_APPROVAL'));
     const deliveriesPendingReturnApproval = groupedCount(deliveries.find(row => row.status === 'PENDING_RETURN_APPROVAL'));
     const deliveriesDeferred = groupedCount(deliveries.find(row => row.status === 'DEFERRED'));
+    const locationPilot = locationTestAssociation(participation?.association?.name, participation?.application?.publicCode);
+    const collecting = locationCollectionOpen(participation?.status)
+      && participation?.association?.status === 'ACTIVE' && !participation.association.archivedAt;
+    const deliveryLocationsPending = collecting && (locationPilot || devicesAllocated > 0 || devicesWithDelegate > 0)
+      ? await prisma.beneficiary.count({
+        where: { ...deliveryLocationCohort(associationId, locationPilot), OR: [{ latitude: null }, { longitude: null }] },
+      })
+      : 0;
     return {
       counts: { beneficiaryLimit: ctx.meSnapshot?.beneficiaryLimit ?? 50, beneficiariesTotal, beneficiariesPendingReview, beneficiariesApproved, beneficiariesRejected, receiptsAwaitingConfirmation, devicesAllocated, delegates, devicesWithDelegate, devicesDelivered, deliveriesPendingApproval, deliveriesPendingReturnApproval, deliveriesDeferred },
+      deliveryLocationsRequired: Boolean(collecting && (locationPilot || deliveryLocationsPending)),
+      deliveryLocationsPending,
       participationStatus: participation?.status ?? null,
       associationName: participation?.association?.name ?? null,
       covenantCompleted: participation?.agreements?.[0]?.status === 'SIGNED' && Boolean(participation.agreements[0].fullyExecutedAt),
