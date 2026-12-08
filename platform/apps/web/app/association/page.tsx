@@ -25,6 +25,7 @@ export default function AssociationDashboardPage() {
   const todayLabel = new Date().toLocaleDateString('ar-SA-u-ca-gregory', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
   const [counts, setCounts] = useState<AssociationCounts | null>(null);
   const [stage, setStage] = useState<string | null>(null);
+  const [locationAction, setLocationAction] = useState<{ pending: number } | null>(null);
   const [associationName, setAssociationName] = useState<string | null>(null);
   const [covenantCompleted, setCovenantCompleted] = useState(false);
   const [informationStatus, setInformationStatus] = useState<'clear' | 'pending'>();
@@ -38,12 +39,13 @@ export default function AssociationDashboardPage() {
     setInformationStatus(undefined);
     (async () => {
       try {
-        const result = await apiFetch<{ counts: AssociationCounts; recentOperations: AuditLogEntry[]; participationStatus: string | null; associationName: string | null; covenantCompleted: boolean }>('/dashboard/association', { signal });
+        const result = await apiFetch<{ counts: AssociationCounts; recentOperations: AuditLogEntry[]; participationStatus: string | null; associationName: string | null; covenantCompleted: boolean; deliveryLocationsRequired?: boolean; deliveryLocationsPending?: number }>('/dashboard/association', { signal });
         if (signal.aborted) return;
         setCounts(result.counts);
         setLatestOps(result.recentOperations);
         setStage(result.participationStatus);
         setAssociationName(result.associationName);
+        setLocationAction(result.deliveryLocationsRequired ? { pending: result.deliveryLocationsPending ?? 0 } : null);
         setCovenantCompleted(result.covenantCompleted === true);
         if (associationProjectStage(result.participationStatus, result.covenantCompleted) && hasCompletedBeneficiaryUpload(result.counts)) {
           // Keep the existing action if the inbox cannot confirm there is no open request.
@@ -62,7 +64,18 @@ export default function AssociationDashboardPage() {
 
   if (guardLoading || !user) return <LoadingState label="جارٍ فتح بوابة الجمعية…" />;
   const nextAction = counts ? associationNextAction(counts, stage, associationName, covenantCompleted, informationStatus) : null;
-  const projectStage = associationProjectStage(stage, covenantCompleted);
+  const cardAction = nextAction && locationAction ? {
+    ...nextAction,
+    kind: 'task' as const,
+    title: 'استكمال مواقع التسليم',
+    owner: associationName ?? 'جمعيتكم',
+    detail: locationAction.pending > 0
+      ? `عدد المواقع المتبقية: ${locationAction.pending}. أضيفوا روابط خرائط Google فرديًا أو برفع ملف Excel.`
+      : 'راجعوا مواقع المستفيدين أو صحّحوها من صفحة مواقع التسليم.',
+    label: 'فتح مواقع التسليم',
+    href: '/association/delivery-locations',
+  } : nextAction;
+  const projectStage = locationAction ? null : associationProjectStage(stage, covenantCompleted);
 
   const queues = counts
     ? [
@@ -92,7 +105,7 @@ export default function AssociationDashboardPage() {
       {!counts && !error && <LoadingState />}
       {counts && (
         <>
-          {nextAction && <AssociationActionCard action={nextAction} projectStage={projectStage} />}
+          {cardAction && <AssociationActionCard action={cardAction} projectStage={projectStage} />}
           <div className="zad-section-head2">
             <div className="zad-framed-title2"><div className="zad-rule2" /><h2>المؤشرات الرئيسية</h2></div>
           </div>

@@ -503,14 +503,14 @@ export function previewXlsxImport(file: File): Promise<{ ok: true; headers: stri
 }
 
 /** يوازي downloadImportTemplateXlsx القديمة — يبدأ تنزيل قالب Excel حقيقي من الخادم. */
-export async function downloadXlsxTemplate(): Promise<void> {
-  const res = await fetch(`${API_BASE}/beneficiaries/import/template.xlsx`, { credentials: 'include' });
+export async function downloadXlsxTemplate(path = '/beneficiaries/import/template.xlsx', fileName = 'beneficiary-import-template.xlsx'): Promise<void> {
+  const res = await fetch(`${API_BASE}${path}`, { credentials: 'include' });
   if (!res.ok) throw new ApiClientError('DOWNLOAD_FAILED', 'تعذّر تنزيل القالب.');
   const blob = await res.blob();
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = 'beneficiary-import-template.xlsx';
+  a.download = fileName;
   a.click();
   URL.revokeObjectURL(url);
 }
