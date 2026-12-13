@@ -5,6 +5,7 @@ import { prisma } from '@alzad/db';
 import { createTestApp } from './utils/bootstrap';
 import { loginAs } from './utils/node2-fixtures';
 import { seedNode3Fixtures, uniquePhone } from './utils/node3-fixtures';
+import { LOCATION_NOTICE } from '../src/modules/beneficiaries/delivery-location.util';
 
 describe('Delivery location pilot', () => {
   it('downloads, previews and saves only locations within the test association', async () => {
@@ -75,29 +76,64 @@ describe('Delivery location pilot', () => {
       await prisma.projectParticipation.create({
         data: { associationId: fx.associationAId, status: 'EXECUTING', activationBasis: 'LEGACY_MIGRATION', agreements: { create: { version: 1, templateVersion: 'TEST', status: 'SIGNED', fullyExecutedAt: new Date(), createdById: otherAccount.id } } },
       });
-      const beforeAllocation = await http.get(path).set('Cookie', other).expect(200);
-      expect(beforeAllocation.body).toEqual([]);
-      await http.patch(path + '/' + outside.id).set('Cookie', other).send({ ...body, opId: randomUUID() }).expect(404);
+      // القرار المعتمد: الموقع مرحلة تحضيرية، فتظهر الأسرة المستهدفة دون اعتماد ولا تخصيص جهاز.
+      const targeted = await http.get(path).set('Cookie', other).expect(200);
+      expect(targeted.body).toEqual([expect.objectContaining({ id: outside.id, latitude: null })]);
+      expect(await prisma.deviceUnit.count({ where: { associationId: fx.associationAId } })).toBe(0);
+      expect((await prisma.beneficiary.findUniqueOrThrow({ where: { id: outside.id } })).reviewStatus).toBe('UNDER_REVIEW');
 
-      await prisma.beneficiary.update({ where: { id: outside.id }, data: { reviewStatus: 'APPROVED' } });
-      const need = await prisma.beneficiaryNeed.create({
-        data: { publicCode: 'NEED-TEST-LOC-1', beneficiaryId: outside.id, associationId: outside.associationId, deviceType: 'REFRIGERATOR', decisionStatus: 'APPROVED' },
-      });
-      const device = await prisma.deviceUnit.create({
-        data: { publicCode: 'DEV-TEST-LOC-1', associationId: outside.associationId, deviceType: 'REFRIGERATOR', status: 'ALLOCATED', currentLocationType: 'WAREHOUSE' },
-      });
-      const allocation = await prisma.deviceAllocation.create({
-        data: { beneficiaryId: outside.id, associationId: outside.associationId, beneficiaryNeedId: need.id, deviceId: device.id },
-      });
-      const assigned = await http.get(path).set('Cookie', other).expect(200);
-      expect(assigned.body).toEqual([expect.objectContaining({ id: outside.id, latitude: null })]);
-      const dashboard = await http.get('/api/v1/dashboard/association').set('Cookie', other).expect(200);
-      expect(dashboard.body).toMatchObject({ deliveryLocationsRequired: true, deliveryLocationsPending: 1 });
+      const pending = await http.get('/api/v1/dashboard/association').set('Cookie', other).expect(200);
+      expect(pending.body).toMatchObject({ deliveryLocationsRequired: true, deliveryLocationsPending: 1 });
 
-      await prisma.deviceAllocation.update({ where: { id: allocation.id }, data: { status: 'RELEASED', releasedAt: new Date() } });
-      await http.patch(path + '/' + outside.id).set('Cookie', other).send({ ...body, opId: randomUUID() }).expect(404);
-      const afterRelease = await http.get('/api/v1/dashboard/association').set('Cookie', other).expect(200);
-      expect(afterRelease.body).toMatchObject({ deliveryLocationsRequired: false, deliveryLocationsPending: 0 });
+      // تطابق النطاق بين البطاقة والصفحة وملف Excel، مع ظهور التنبيه المعتمد في الملف.
+      const sheetFor = async (cookie: string) => {
+        const file = await http.get(path + '/template.xlsx').set('Cookie', cookie).buffer(true).parse((res, cb) => {
+          const chunks: Buffer[] = [];
+          res.on('data', chunk => chunks.push(chunk));
+          res.on('end', () => cb(null, Buffer.concat(chunks)));
+        }).expect(200);
+        const book = new ExcelJS.Workbook();
+        await book.xlsx.load(file.body);
+        return book.worksheets[0];
+      };
+      const targetedSheet = await sheetFor(other);
+      expect(targetedSheet.rowCount - 1).toBe(pending.body.deliveryLocationsPending);
+      expect(targetedSheet.getCell('A2').text).toBe(outside.publicCode);
+      expect(targetedSheet.getCell('E1').text).toBe(LOCATION_NOTICE);
+      expect(['A1', 'B1', 'C1', 'D1'].map(cell => targetedSheet.getCell(cell).text))
+        .toEqual(['رقم المستفيد', 'اسم المستفيد', 'رقم الجوال', 'رابط خرائط Google']);
+
+      // الملف نفسه يبقى مقبولًا في الاستيراد رغم خانة التنبيه.
+      targetedSheet.getCell('D2').value = { text: 'دبوس المنزل', hyperlink: link };
+      const roundTrip = await http.post(path + '/preview-xlsx').set('Cookie', other)
+        .attach('file', Buffer.from(await targetedSheet.workbook.xlsx.writeBuffer()), 'locations.xlsx').expect(201);
+      expect(roundTrip.body).toEqual([expect.objectContaining({ row: 2, id: outside.id, lat: 24.5, lng: 46.6 })]);
+
+      await http.patch(path + '/' + outside.id).set('Cookie', other).send({ ...body, opId: randomUUID() }).expect(200);
+      const saved = await prisma.beneficiary.findUniqueOrThrow({ where: { id: outside.id } });
+      expect([Number(saved.latitude), saved.reviewStatus]).toEqual([24.5, 'UNDER_REVIEW']);
+
+      // بعد الاكتمال يبقى الإجراء متاحًا للمراجعة والتصحيح، والموقع المحفوظ محمي من الاستيراد.
+      const completed = await http.get('/api/v1/dashboard/association').set('Cookie', other).expect(200);
+      expect(completed.body).toMatchObject({ deliveryLocationsRequired: true, deliveryLocationsPending: 0 });
+      expect((await sheetFor(other)).rowCount).toBe(1);
+      const guarded = await http.post(path + '/preview-xlsx').set('Cookie', other)
+        .attach('file', Buffer.from(await targetedSheet.workbook.xlsx.writeBuffer()), 'locations.xlsx').expect(201);
+      expect(guarded.body).toEqual([expect.objectContaining({ row: 2, error: expect.any(String) })]);
+      expect(Number((await prisma.beneficiary.findUniqueOrThrow({ where: { id: outside.id } })).latitude)).toBe(24.5);
+
+      // المرفوض نهائيًا والمؤرشف خارج النطاق، وجمعية بلا مستهدفين لا يظهر لها الإجراء.
+      await prisma.beneficiary.update({ where: { id: outside.id }, data: { reviewStatus: 'REJECTED' } });
+      expect((await http.get(path).set('Cookie', other).expect(200)).body).toEqual([]);
+      const none = await http.get('/api/v1/dashboard/association').set('Cookie', other).expect(200);
+      expect(none.body).toMatchObject({ deliveryLocationsRequired: false, deliveryLocationsPending: 0 });
+      await prisma.beneficiary.update({ where: { id: outside.id }, data: { reviewStatus: 'UNDER_REVIEW', archivedAt: new Date() } });
+      expect((await http.get(path).set('Cookie', other).expect(200)).body).toEqual([]);
+
+      // عزل البيانات: لا تظهر أسر الجمعية الأخرى ولا تُحفظ مواقعها.
+      expect((await http.get(path).set('Cookie', cookie).expect(200)).body.map((r: { id: string }) => r.id))
+        .toEqual([first.id, second.id]);
+      await http.patch(path + '/' + outside.id).set('Cookie', cookie).send({ ...body, opId: randomUUID() }).expect(404);
 
     } finally {
       await app.close();

@@ -81,14 +81,17 @@ export class DashboardService {
     const locationPilot = locationTestAssociation(participation?.association?.name, participation?.application?.publicCode);
     const collecting = locationCollectionOpen(participation?.status)
       && participation?.association?.status === 'ACTIVE' && !participation.association.archivedAt;
-    const deliveryLocationsPending = collecting && (locationPilot || devicesAllocated > 0 || devicesWithDelegate > 0)
-      ? await prisma.beneficiary.count({
-        where: { ...deliveryLocationCohort(associationId, locationPilot), OR: [{ latitude: null }, { longitude: null }] },
-      })
-      : 0;
+    // جمع المواقع مرحلة تحضيرية سابقة للتخصيص، فلا يُشترط وجود أجهزة مخصصة لإظهاره.
+    const locationCohort = deliveryLocationCohort(associationId, locationPilot);
+    const [deliveryLocationsPending, deliveryLocationsTargeted] = collecting
+      ? await boundedReads([
+        () => prisma.beneficiary.count({ where: { ...locationCohort, OR: [{ latitude: null }, { longitude: null }] } }),
+        () => prisma.beneficiary.count({ where: locationCohort }),
+      ])
+      : ([0, 0] as [number, number]);
     return {
       counts: { beneficiaryLimit: ctx.meSnapshot?.beneficiaryLimit ?? 50, beneficiariesTotal, beneficiariesPendingReview, beneficiariesApproved, beneficiariesRejected, receiptsAwaitingConfirmation, devicesAllocated, delegates, devicesWithDelegate, devicesDelivered, deliveriesPendingApproval, deliveriesPendingReturnApproval, deliveriesDeferred },
-      deliveryLocationsRequired: Boolean(collecting && (locationPilot || deliveryLocationsPending)),
+      deliveryLocationsRequired: Boolean(collecting && (locationPilot || deliveryLocationsTargeted)),
       deliveryLocationsPending,
       participationStatus: participation?.status ?? null,
       associationName: participation?.association?.name ?? null,

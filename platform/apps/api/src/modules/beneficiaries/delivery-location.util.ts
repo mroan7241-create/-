@@ -3,6 +3,8 @@ import type { Prisma } from '@alzad/db';
 import { ApiError } from '../../common/api-error';
 
 const HEADERS = ['رقم المستفيد', 'اسم المستفيد', 'رقم الجوال', 'رابط خرائط Google'];
+/** تنبيه خارج الأعمدة الأربعة التي يقرأها الاستيراد، فلا يؤثر على توافق الملف. */
+export const LOCATION_NOTICE = 'تسجيل موقع المستفيد إجراء تحضيري لتسهيل عمليات التسليم، ولا يعني اعتماد استحقاقه أو تخصيص جهاز له.';
 export const LOCATION_FILE_LIMIT = 1024 * 1024;
 export const LOCATION_ROWS_LIMIT = 100;
 
@@ -16,13 +18,10 @@ export function deliveryLocationCohort(associationId: string, demo: boolean): Pr
   if (demo) return base;
   return {
     ...base,
-    reviewStatus: 'APPROVED',
+    // مرحلة تحضيرية: الموقع يُجمع لكل أسرة مسجلة لدى الجمعية المشاركة، عدا المرفوضة
+    // نهائيًا والمؤرشفة. لا يشترط اعتماد الأسرة ولا وجود تخصيص جهاز فعلي لها.
+    reviewStatus: { not: 'REJECTED' },
     association: { status: 'ACTIVE', archivedAt: null, participation: { is: { status: { in: ['ACTIVE', 'EXECUTING'] } } } },
-    deviceAllocations: { some: {
-      associationId,
-      status: 'ACTIVE',
-      device: { status: { in: ['ALLOCATED', 'WITH_DELEGATE'] } },
-    } },
   };
 }
 
@@ -34,6 +33,12 @@ export async function deliveryLocationWorkbook(rows: { publicCode: string; name:
   header.height = 27;
   header.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF781539' } };
   header.font = { name: 'Arial', bold: true, color: { argb: 'FFFFFFFF' } };
+  const notice = header.getCell(5);
+  notice.value = LOCATION_NOTICE;
+  notice.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFF2DA' } };
+  notice.font = { name: 'Arial', size: 10, bold: false, color: { argb: 'FF5B4636' } };
+  notice.alignment = { vertical: 'middle', horizontal: 'right', wrapText: true };
+  sheet.getColumn(5).width = 72;
   for (const row of rows) {
     const cells = sheet.addRow([row.publicCode, row.name, row.phone, '']);
     cells.height = 22;
