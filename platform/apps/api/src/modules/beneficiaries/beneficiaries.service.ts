@@ -182,27 +182,30 @@ export class BeneficiariesService {
       if (item.populated && item.code) counts.set(item.code, (counts.get(item.code) ?? 0) + 1);
     }
 
-    const result = [];
     const lookupDeadline = AbortSignal.timeout(15_000);
-    for (let i = 0; i < items.length; i += 8) {
-      const batch = await Promise.all(items.slice(i, i + 8).map(async ({ row, code, link, populated }) => {
-        if (!populated) return { row, code, status: 'empty' as const, error: 'لم يُضف رابط في عمود خرائط Google لهذا الصف.' };
-        if (!code) return { row, status: 'invalid' as const, error: 'رقم المستفيد فارغ. انسخه من قالب الجمعية.' };
-        const target = beneficiaries.get(code);
-        if (!target) return { row, code, status: 'invalid' as const, error: 'رقم المستفيد غير موجود في قائمة جمعيتكم. راجعوا الرقم في القالب المحدث.' };
-        const entry = { row, code, name: target.name };
-        if (counts.get(code)! > 1) return { ...entry, status: 'invalid' as const, error: 'رقم المستفيد مكرر. اتركوا رابطًا واحدًا لهذا المستفيد.' };
-        if (locationConfirmed(target)) return { ...entry, status: 'already_saved' as const, error: 'الموقع محفوظ مسبقًا. يمكن تصحيحه من بطاقة المستفيد.' };
-        try {
-          if (!link) return { ...entry, status: 'invalid' as const, error: 'تعذّر قراءة خلية الرابط. الصقوا رابط خرائط Google نفسه في الخلية.' };
-          const point = await resolveDeliveryPoint(link, lookupDeadline);
-          return { ...entry, status: 'ready' as const, ...point, id: target.id, version: target.locationUpdatedAt?.toISOString() ?? null };
-        } catch (error) {
-          return { ...entry, status: 'invalid' as const, error: error instanceof ApiError ? error.message : 'تعذّرت قراءة الرابط. أعيدوا نسخ رابط الدبوس من خرائط Google.' };
-        }
-      }));
-      result.push(...batch);
-    }
+    const previewRow = async ({ row, code, link, populated }: (typeof items)[number]) => {
+      if (!populated) return { row, code, status: 'empty' as const, error: 'لم يُضف رابط في عمود خرائط Google لهذا الصف.' };
+      if (!code) return { row, status: 'invalid' as const, error: 'رقم المستفيد فارغ. انسخه من قالب الجمعية.' };
+      const target = beneficiaries.get(code);
+      if (!target) return { row, code, status: 'invalid' as const, error: 'رقم المستفيد غير موجود في قائمة جمعيتكم. راجعوا الرقم في القالب المحدث.' };
+      const entry = { row, code, name: target.name };
+      if (counts.get(code)! > 1) return { ...entry, status: 'invalid' as const, error: 'رقم المستفيد مكرر. اتركوا رابطًا واحدًا لهذا المستفيد.' };
+      if (locationConfirmed(target)) return { ...entry, status: 'already_saved' as const, error: 'الموقع محفوظ مسبقًا. يمكن تصحيحه من بطاقة المستفيد.' };
+      try {
+        if (!link) return { ...entry, status: 'invalid' as const, error: 'تعذّر قراءة خلية الرابط. الصقوا رابط خرائط Google نفسه في الخلية.' };
+        const point = await resolveDeliveryPoint(link, lookupDeadline);
+        return { ...entry, status: 'ready' as const, ...point, id: target.id, version: target.locationUpdatedAt?.toISOString() ?? null };
+      } catch (error) {
+        return { ...entry, status: 'invalid' as const, error: error instanceof ApiError ? error.message : 'تعذّرت قراءة الرابط. أعيدوا نسخ رابط الدبوس من خرائط Google.' };
+      }
+    };
+
+    const result = new Array<Awaited<ReturnType<typeof previewRow>>>(items.length);
+    const pending = items.entries();
+    // Each worker takes the next row as soon as it finishes. Keep the file's order in the response.
+    await Promise.all(Array.from({ length: Math.min(8, items.length) }, async () => {
+      for (const [index, item] of pending) result[index] = await previewRow(item);
+    }));
     return result;
   }
 
