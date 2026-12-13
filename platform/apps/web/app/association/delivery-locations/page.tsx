@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { AppShell } from '../../components/AppShell';
 import { LoadingState } from '../../components/States';
-import { ApiClientError, apiFetch, apiUpload, downloadXlsxTemplate, newOpId } from '../../lib/api';
+import { ApiClientError, apiFetch, apiUpload, downloadXlsxTemplate } from '../../lib/api';
 import { useRoleGuard } from '../../lib/use-role-guard';
 import styles from './locations.module.css';
 
@@ -17,10 +17,22 @@ type PreviewRow = ReadyRow | (RowLabel & { status?: 'already_saved' | 'invalid' 
 type LocationView = 'all' | 'missing' | 'saved';
 const hasLocation = (person: Person) => person.latitude !== null && person.longitude !== null;
 const mapUrl = (lat: number | string, lng: number | string) => `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${lat},${lng}`)}`;
+
+function newLocationOpId() {
+  if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-');
+}
+
 const errorMessage = (error: unknown, fallback = 'تعذّر إكمال الطلب. أعيدوا المحاولة.') => {
   if (error instanceof ApiClientError) {
     if (error.code === 'NETWORK_ERROR') return 'تعذّر الاتصال. تحقّقوا من الإنترنت وأعيدوا المحاولة.';
     if (error.code === 'LOCATION_CHANGED') return 'تغيّر الموقع بعد فتح المعاينة. حدّثوا القائمة وافتحوا بطاقة المستفيد مجددًا أو أعيدوا رفع الملف.';
+    if (error.code === 'AUTH_VALIDATION_FAILED') return 'تعذّر قبول بيانات الطلب. حدّثوا الصفحة وأعيدوا المحاولة.';
+    if (error.code === 'HTTP_413') return 'حجم الملف يتجاوز الحد المسموح. ارفعوا نسخة أصغر من قالب Excel.';
     if (error.code === 'UNKNOWN_ERROR' || error.code === 'INTERNAL_ERROR') return fallback;
     return error.message;
   }
@@ -69,7 +81,7 @@ export default function DeliveryLocationsPage() {
 
   async function save(id: string, version: string | null, point: Point, source: 'MAP' | 'IMPORT') {
     const key = JSON.stringify([id, version, point.lat, point.lng, source]);
-    const opId = operations.current.get(key) ?? newOpId();
+    const opId = operations.current.get(key) ?? newLocationOpId();
     operations.current.set(key, opId);
     const response = await apiFetch<{ ok: true }>(`${endpoint}/${id}`, {
       method: 'PATCH',
