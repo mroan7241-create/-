@@ -23,6 +23,8 @@ import {
 } from './dto/beneficiary.dto';
 import { PromoteReserveDto, ReplaceBeneficiaryDto, SetBeneficiaryListDto } from './dto/beneficiary-list.dto';
 
+const legacyDeliveryLocationOpId = /^web-[a-z0-9]{8}-[a-z0-9]{1,8}$/;
+
 class DeliveryLocationLinkDto {
   @IsString()
   @MaxLength(2048)
@@ -41,7 +43,9 @@ class SaveDeliveryLocationDto {
   @IsIn(['MAP', 'IMPORT'])
   source!: 'MAP' | 'IMPORT';
 
-  @IsUUID()
+  // Older tabs can still send the operation ID format generated before the frontend update.
+  @ValidateIf((_, value) => typeof value !== 'string' || !legacyDeliveryLocationOpId.test(value))
+  @IsUUID(undefined, { message: 'تعذّر التحقق من طلب الحفظ. حدّثوا الصفحة وأعيدوا المحاولة.' })
   opId!: string;
 
   @ValidateIf((_, value) => value !== null)

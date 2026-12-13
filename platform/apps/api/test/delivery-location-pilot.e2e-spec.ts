@@ -40,8 +40,12 @@ describe('Delivery location pilot', () => {
       expect(point.body).toEqual({ lat: 24.5, lng: 46.6 });
       await http.post(path + '/preview').set('Cookie', cookie).send({ link: 'https://www.google.com/maps/@24.5,46.6,15z' }).expect(400);
       const body = { ...point.body, source: 'MAP', version: null, opId: randomUUID() };
-      await http.patch(path + '/' + outside.id).set('Cookie', cookie).send(body).expect(404);
-      await http.patch(path + '/' + first.id).set('Cookie', cookie).send(body).expect(200);
+      const invalid = await http.patch(path + '/' + first.id).set('Cookie', cookie).send({ ...body, opId: 'web-too-short' }).expect(400);
+      expect(invalid.body.error.message).toContain('تعذّر التحقق من طلب الحفظ');
+      const oldTab = { ...body, opId: 'web-mj6oc7a1-n0ug258a' };
+      await http.patch(path + '/' + outside.id).set('Cookie', cookie).send(oldTab).expect(404);
+      await http.patch(path + '/' + first.id).set('Cookie', cookie).send(oldTab).expect(200);
+      await http.patch(path + '/' + first.id).set('Cookie', cookie).send(oldTab).expect(200);
 
       const response = await http.get(path + '/template.xlsx').set('Cookie', cookie).buffer(true).parse((res, cb) => {
         const chunks: Buffer[] = [];
