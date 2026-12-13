@@ -3,6 +3,7 @@ import type { Prisma } from '@alzad/db';
 import { ApiError } from '../../common/api-error';
 
 const HEADERS = ['رقم المستفيد', 'اسم المستفيد', 'رقم الجوال', 'رابط خرائط Google'];
+const literalHyperlink = /^HYPERLINK\(\s*"((?:[^"]|"")*)"\s*[,;]/i;
 /** تنبيه خارج الأعمدة الأربعة التي يقرأها الاستيراد، فلا يؤثر على توافق الملف. */
 export const LOCATION_NOTICE = 'تسجيل موقع المستفيد إجراء تحضيري لتسهيل عمليات التسليم، ولا يعني اعتماد استحقاقه أو تخصيص جهاز له.';
 export const LOCATION_FILE_LIMIT = 1024 * 1024;
@@ -62,29 +63,35 @@ export async function readDeliveryLocationWorkbook(buffer: Buffer) {
     throw new ApiError('LOCATION_FILE_HEADERS', 'نزّل قالب مواقع التسليم وحافظ على عناوين الأعمدة', 400);
   }
   if (sheet.rowCount > LOCATION_ROWS_LIMIT + 1) throw new ApiError('LOCATION_FILE_ROWS', 'الحد الأقصى 100 صف في الدفعة', 400);
-  const rows: { row: number; code: string; link: string }[] = [];
+  const rows: { row: number; code: string; link: string; populated: boolean }[] = [];
   sheet.eachRow((row, number) => {
     if (number === 1) return;
     const value = row.getCell(4).value;
-    const link = typeof value === 'string' ? value.trim()
+    const formula = value && typeof value === 'object' && ('formula' in value || 'sharedFormula' in value) ? row.getCell(4).formula : '';
+    const literal = literalHyperlink.exec(formula ?? '');
+    const link = literal ? literal[1].replace(/""/g, '"').trim()
+      : typeof value === 'string' ? value.trim()
       : value && typeof value === 'object' && 'hyperlink' in value ? value.hyperlink.trim()
       : value ? row.getCell(4).text.trim() : '';
-    if (link) rows.push({ row: number, code: row.getCell(1).text.trim(), link });
+    const code = row.getCell(1).text.trim().toUpperCase();
+    const populated = Boolean(link || formula || row.getCell(4).text.trim());
+    if (populated || code || row.getCell(2).text.trim() || row.getCell(3).text.trim()) rows.push({ row: number, code, link, populated });
   });
   return rows;
 }
 
-const MAP_HOSTS = new Set(['google.com', 'www.google.com', 'maps.google.com']);
-const badPoint = () => new ApiError('LOCATION_PIN_REQUIRED', 'ألصق رابط دبوس يحدد مدخل المنزل في خرائط Google', 400);
+const MAP_HOSTS = new Set(['google.com', 'www.google.com', 'maps.google.com', 'google.com.sa', 'www.google.com.sa', 'maps.google.com.sa']);
+const badPoint = () => new ApiError('LOCATION_PIN_REQUIRED', 'الرابط لا يحدد دبوسًا. حدّد مدخل المنزل في خرائط Google ثم اختر «مشاركة» وانسخ الرابط.', 400);
+const badLink = () => new ApiError('LOCATION_LINK_FORMAT', 'أدخل رابط مشاركة من خرائط Google يبدأ بـ https://.', 400);
 const coordinates = /^(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)$/;
 
 function allowedMapsUrl(value: string) {
   const url = URL.parse(value);
-  if (!url || url.protocol !== 'https:' || url.username || url.password || url.port) throw badPoint();
+  if (!url || url.protocol !== 'https:' || url.username || url.password || url.port) throw badLink();
   if (url.hostname === 'maps.app.goo.gl' && /^\/[\w-]+\/?$/.test(url.pathname)) return url;
   if (url.hostname === 'goo.gl' && /^\/maps\/[\w-]+\/?$/.test(url.pathname)) return url;
-  if (MAP_HOSTS.has(url.hostname) && (url.hostname === 'maps.google.com' || /^\/maps(?:\/|$)/.test(url.pathname))) return url;
-  throw badPoint();
+  if (MAP_HOSTS.has(url.hostname) && (url.hostname.startsWith('maps.google.') || /^\/maps(?:\/|$)/.test(url.pathname))) return url;
+  throw badLink();
 }
 
 export async function resolveDeliveryPoint(link: string, batchSignal?: AbortSignal) {
@@ -94,17 +101,27 @@ export async function resolveDeliveryPoint(link: string, batchSignal?: AbortSign
   const signal = batchSignal ? AbortSignal.any([timeout, batchSignal]) : timeout;
   for (let redirect = 0; !MAP_HOSTS.has(url.hostname); redirect++) {
     if (redirect === 3) throw badPoint();
-    const response = await fetch(url, { redirect: 'manual', signal });
+    let response: Response;
+    try {
+      response = await fetch(url, { redirect: 'manual', signal });
+    } catch {
+      throw new ApiError(signal.aborted ? 'LOCATION_LINK_TIMEOUT' : 'LOCATION_LINK_UNREADABLE',
+        signal.aborted ? 'انتهت مهلة فتح الرابط المختصر. أعد المحاولة أو انسخ رابط الدبوس بعد فتحه.'
+          : 'تعذّر الاتصال بخرائط Google لفتح الرابط المختصر. افتح الرابط، ثم انسخ رابط الدبوس من جديد.', 422);
+    }
     const next = response.headers.get('location');
     await response.body?.cancel();
-    if (response.status < 300 || response.status >= 400 || !next) throw badPoint();
+    if (response.status < 300 || response.status >= 400 || !next) {
+      throw new ApiError('LOCATION_SHORT_LINK_INVALID', 'لم يفتح الرابط المختصر دبوسًا. افتحه عندك وتحقّق منه، ثم انسخ رابط المشاركة من جديد.', 400);
+    }
     url = allowedMapsUrl(new URL(next, url).href);
   }
   // Only accept explicit pin coordinates. The @lat,lng segment is a camera center.
   const address = url.searchParams.get('query') ?? url.searchParams.get('q') ?? '';
-  const path = decodeURIComponent(url.pathname);
+  let path: string;
+  try { path = decodeURIComponent(url.pathname); } catch { throw badLink(); }
   const marker = coordinates.exec(address.trim())
-    ?? coordinates.exec(/^\/maps\/place\/([^/]+)/.exec(path)?.[1] ?? '')
+    ?? coordinates.exec(/^\/maps\/(?:place|search)\/([^/]+)/.exec(path)?.[1]?.replace(/\+/g, ' ') ?? '')
     ?? (path.startsWith('/maps/place/') ? /!3d(-?\d+(?:\.\d+)?)!4d(-?\d+(?:\.\d+)?)(?:!|\/|$)/.exec(path) : null);
   if (!marker) throw badPoint();
   const lat = Number(marker[1]);

@@ -57,16 +57,19 @@ describe('Delivery location pilot', () => {
       sheet.getCell('D2').value = { text: 'دبوس المنزل', hyperlink: link };
       sheet.addRow([outside.publicCode, '', '', link]);
       sheet.addRow([first.publicCode, '', '', link]);
+      sheet.addRow([second.publicCode, second.name, second.phone]);
       const preview = await http.post(path + '/preview-xlsx').set('Cookie', cookie)
         .attach('file', Buffer.from(await workbook.xlsx.writeBuffer()), 'locations.xlsx').expect(201);
       expect(preview.body).toEqual([
-        expect.objectContaining({ row: 2, id: second.id, lat: 24.5, lng: 46.6 }),
-        expect.objectContaining({ row: 3, error: expect.any(String) }),
-        expect.objectContaining({ row: 4, error: expect.any(String) }),
+        expect.objectContaining({ row: 2, status: 'ready', id: second.id, lat: 24.5, lng: 46.6 }),
+        expect.objectContaining({ row: 3, status: 'invalid', error: expect.any(String) }),
+        expect.objectContaining({ row: 4, status: 'already_saved', error: expect.any(String) }),
+        expect.objectContaining({ row: 5, status: 'empty', code: second.publicCode, error: expect.any(String) }),
       ]);
       expect((await prisma.beneficiary.findUniqueOrThrow({ where: { id: second.id } })).latitude).toBeNull();
       const { lat, lng, version } = preview.body[0];
       const bulk = { lat, lng, version, source: 'IMPORT', opId: randomUUID() };
+      await http.patch(path + '/' + second.id).set('Cookie', cookie).send(bulk).expect(200);
       await http.patch(path + '/' + second.id).set('Cookie', cookie).send(bulk).expect(200);
       await http.patch(path + '/' + second.id).set('Cookie', cookie).send({ ...bulk, opId: randomUUID() }).expect(409);
       const stored = await prisma.beneficiary.findUniqueOrThrow({ where: { id: second.id } });
@@ -104,7 +107,10 @@ describe('Delivery location pilot', () => {
         .toEqual(['رقم المستفيد', 'اسم المستفيد', 'رقم الجوال', 'رابط خرائط Google']);
 
       // الملف نفسه يبقى مقبولًا في الاستيراد رغم خانة التنبيه.
-      targetedSheet.getCell('D2').value = { text: 'دبوس المنزل', hyperlink: link };
+      targetedSheet.getCell('D2').value = {
+        formula: 'HYPERLINK("https://www.google.com.sa/maps/search/24.5,46.6","دبوس المنزل")',
+        result: 'دبوس المنزل',
+      };
       const roundTrip = await http.post(path + '/preview-xlsx').set('Cookie', other)
         .attach('file', Buffer.from(await targetedSheet.workbook.xlsx.writeBuffer()), 'locations.xlsx').expect(201);
       expect(roundTrip.body).toEqual([expect.objectContaining({ row: 2, id: outside.id, lat: 24.5, lng: 46.6 })]);
