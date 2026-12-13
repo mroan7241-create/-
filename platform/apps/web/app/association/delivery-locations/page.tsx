@@ -33,8 +33,9 @@ const errorMessage = (error: unknown, fallback = 'تعذّر إكمال الطل
     if (error.code === 'LOCATION_CHANGED') return 'تغيّر الموقع بعد فتح المعاينة. حدّثوا القائمة وافتحوا بطاقة المستفيد مجددًا أو أعيدوا رفع الملف.';
     if (error.code === 'AUTH_VALIDATION_FAILED') return 'تعذّر قبول بيانات الطلب. حدّثوا الصفحة وأعيدوا المحاولة.';
     if (error.code === 'HTTP_413') return 'حجم الملف يتجاوز الحد المسموح. ارفعوا نسخة أصغر من قالب Excel.';
+    if (error.code === 'HTTP_429') return 'طلبات كثيرة خلال وقت قصير. انتظروا قليلًا ثم أعيدوا المحاولة.';
     if (error.code === 'UNKNOWN_ERROR' || error.code === 'INTERNAL_ERROR') return fallback;
-    return error.message;
+    return /\p{Script=Arabic}/u.test(error.message) ? error.message : fallback;
   }
   return fallback;
 };
