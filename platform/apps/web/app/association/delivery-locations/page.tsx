@@ -113,6 +113,8 @@ export default function DeliveryLocationsPage() {
           {people && <strong className={styles.count}>{ready} من {people.length} موقعًا محفوظًا</strong>}
         </header>
 
+        <p className={styles.disclaimer}>تسجيل موقع المستفيد إجراء تحضيري لتسهيل عمليات التسليم، ولا يعني اعتماد استحقاقه أو تخصيص جهاز له.</p>
+
         {notice && <p className={styles.notice} role="status">{notice}</p>}
         {error && <p className={styles.error} role="alert">{error}</p>}
         {!people && !error && <LoadingState label="جارٍ تحميل المواقع…" />}
