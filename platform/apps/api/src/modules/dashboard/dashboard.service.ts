@@ -1,9 +1,11 @@
 import { Injectable } from '@nestjs/common';
 import { AccountRole, prisma } from '@alzad/db';
+import { hasAdminPermission } from '@alzad/shared';
 import { authForbidden } from '../../common/api-error';
 import type { AuthContext } from '../auth/auth.types';
 import { adminApplicationScopeWhere, adminAssociationScopeWhere, adminAuditScopeWhere } from '../auth/admin-route-permissions';
 import { deliveryLocationCohort, locationCollectionOpen, locationTestAssociation } from '../beneficiaries/delivery-location.util';
+import { locationConfirmed } from '../beneficiaries/beneficiary-location.util';
 import { boundedReads } from '../../common/bounded-reads';
 
 @Injectable()
@@ -56,6 +58,55 @@ export class DashboardService {
     };
   }
 
+  async deliveryLocations(ctx: AuthContext) {
+    if (ctx.role !== AccountRole.ADMIN) throw authForbidden();
+    const canReadReports = hasAdminPermission(ctx.adminFullAccess, ctx.adminPermissions, 'escalations.read');
+    const associations = await prisma.association.findMany({
+      where: {
+        status: 'ACTIVE',
+        archivedAt: null,
+        AND: [
+          adminAssociationScopeWhere(ctx),
+          { participation: { is: { status: { in: ['ACTIVE', 'EXECUTING'] } } } },
+          { NOT: { name: 'جمعية تجربة', participation: { is: { application: { is: { publicCode: 'APP-000328' } } } } } },
+        ],
+      },
+      select: {
+        id: true,
+        name: true,
+        beneficiaries: {
+          where: { archivedAt: null, reviewStatus: { not: 'REJECTED' } },
+          select: {
+            latitude: true,
+            longitude: true,
+            locationUpdatedAt: true,
+            deviceAllocations: { where: { status: 'ACTIVE' }, take: 1, select: { id: true } },
+          },
+        },
+        escalationCases: {
+          where: canReadReports ? {
+            status: { in: ['OPEN', 'NEEDS_INFO'] },
+            category: { in: ['DELIVERY_LOCATION', 'مواقع التسليم', 'استكمال مواقع التسليم', 'رفع مواقع التسليم', 'رفع مواقع المستفيدين'] },
+          } : { id: { in: [] } },
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+          take: 1,
+          select: { description: true },
+        },
+      },
+    });
+    return {
+      updatedAt: new Date().toISOString(),
+      canReadReports,
+      associations: associations.map(({ id, name, beneficiaries, escalationCases }) => ({
+        id,
+        name,
+        allocated: locationProgress(beneficiaries.filter(row => row.deviceAllocations.length > 0)),
+        targeted: locationProgress(beneficiaries),
+        report: escalationCases[0]?.description ?? null,
+      })),
+    };
+  }
+
   async association(ctx: AuthContext) {
     if (ctx.role !== AccountRole.ASSOCIATION || !ctx.associationId) throw authForbidden();
     const associationId = ctx.associationId;
@@ -103,4 +154,13 @@ export class DashboardService {
 
 function groupedCount(group: { _count?: true | { _all?: number } } | undefined): number {
   return group && typeof group._count === 'object' ? group._count._all ?? 0 : 0;
+}
+
+function locationProgress(rows: { latitude: unknown; longitude: unknown; locationUpdatedAt: Date | null }[]) {
+  const saved = rows.filter(locationConfirmed);
+  return {
+    total: rows.length,
+    saved: saved.length,
+    lastSavedAt: saved.reduce((latest, row) => Math.max(latest, row.locationUpdatedAt?.getTime() ?? 0), 0) || null,
+  };
 }

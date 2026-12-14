@@ -80,6 +80,7 @@ export const ADMIN_ROUTE_POLICIES: Readonly<Record<string, AdminPermission | 'se
   'GET /accounts/abanmi': 'abanmi.manage', 'POST /accounts/abanmi': 'abanmi.manage',
   'POST /auth/associations/:id/reset-password': 'associations.manage',
   'GET /dashboard/admin': 'dashboard.read',
+  'GET /dashboard/admin/delivery-locations': 'deliveries.read',
   'GET /association-applications': 'applications.read',
   'GET /association-applications/:id': 'applications.read',
   'GET /association-applications/:id/license-file': 'applications.read',

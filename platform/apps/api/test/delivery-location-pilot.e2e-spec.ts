@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import ExcelJS from 'exceljs';
 import request from 'supertest';
-import { prisma } from '@alzad/db';
+import { Prisma, prisma } from '@alzad/db';
 import { createTestApp } from './utils/bootstrap';
 import { loginAs } from './utils/node2-fixtures';
 import { seedNode3Fixtures, uniquePhone } from './utils/node3-fixtures';
+import { seedTestFixtures } from './utils/fixtures';
 import { LOCATION_NOTICE } from '../src/modules/beneficiaries/delivery-location.util';
 
 describe('Delivery location pilot', () => {
@@ -144,6 +145,49 @@ describe('Delivery location pilot', () => {
       expect((await http.get(path).set('Cookie', cookie).expect(200)).body.map((r: { id: string }) => r.id))
         .toEqual([first.id, second.id]);
       await http.patch(path + '/' + outside.id).set('Cookie', cookie).send({ ...body, opId: randomUUID() }).expect(404);
+
+      const base = await seedTestFixtures();
+      const admin = await loginAs(app, base.adminEmail, base.adminPassword);
+      const adminAccount = await prisma.account.findFirstOrThrow({ where: { email: base.adminEmail }, select: { id: true } });
+      await prisma.beneficiary.update({ where: { id: outside.id }, data: { archivedAt: null } });
+      await makeBeneficiary('BEN-TEST-LOC-4', fx.associationAId);
+      for (const deviceType of ['OVEN', 'REFRIGERATOR'] as const) {
+        const need = await prisma.beneficiaryNeed.create({ data: {
+          publicCode: `NED-TEST-LOC-${deviceType}`, associationId: fx.associationAId, beneficiaryId: outside.id, deviceType, decisionStatus: 'APPROVED',
+        } });
+        const device = await prisma.deviceUnit.create({ data: {
+          publicCode: `DEV-TEST-LOC-${deviceType}`, associationId: fx.associationAId, deviceType, status: 'ALLOCATED', currentLocationType: 'WAREHOUSE',
+        } });
+        await prisma.deviceAllocation.create({ data: {
+          deviceId: device.id, beneficiaryNeedId: need.id, beneficiaryId: outside.id, associationId: fx.associationAId,
+        } });
+      }
+      await prisma.escalationCase.create({ data: {
+        associationId: fx.associationAId, createdById: otherAccount.id, category: 'مواقع التسليم',
+        severity: 'LOW', description: 'بلاغ تجريبي عن رابط موقع', requestedAction: 'المراجعة',
+      } });
+      const trackingPath = '/api/v1/dashboard/admin/delivery-locations';
+      await http.get(trackingPath).set('Cookie', other).expect(403);
+      const tracking = await http.get(trackingPath).set('Cookie', admin).expect(200);
+      expect(tracking.headers['cache-control']).toBe('private, no-store');
+      expect(tracking.body.associations).toContainEqual(expect.objectContaining({
+        id: fx.associationAId,
+        allocated: { total: 1, saved: 1, lastSavedAt: expect.any(Number) },
+        targeted: { total: 2, saved: 1, lastSavedAt: expect.any(Number) },
+        report: 'بلاغ تجريبي عن رابط موقع',
+      }));
+      expect(tracking.body.associations.map((row: { id: string }) => row.id)).not.toContain(fx.associationBId);
+      expect(JSON.stringify(tracking.body)).not.toContain(outside.phone);
+      await prisma.account.update({ where: { id: adminAccount.id }, data: { adminFullAccess: false, adminPermissions: ['deliveries.read'] } });
+      const restricted = await http.get(trackingPath).set('Cookie', admin).expect(200);
+      expect(restricted.body.canReadReports).toBe(false);
+      expect(restricted.body.associations.find((row: { id: string }) => row.id === fx.associationAId).report).toBeNull();
+      await prisma.account.update({ where: { id: adminAccount.id }, data: { adminApplicationScope: { regionCodes: ['0002'] } } });
+      const region = await http.get(trackingPath).set('Cookie', admin).expect(200);
+      expect(region.body.associations.map((row: { id: string }) => row.id)).not.toContain(fx.associationAId);
+      await prisma.account.update({ where: { id: adminAccount.id }, data: { adminPermissions: ['dashboard.read'] } });
+      await http.get(trackingPath).set('Cookie', admin).expect(403);
+      await prisma.account.update({ where: { id: adminAccount.id }, data: { adminFullAccess: true, adminPermissions: [], adminApplicationScope: Prisma.DbNull } });
 
     } finally {
       await app.close();
