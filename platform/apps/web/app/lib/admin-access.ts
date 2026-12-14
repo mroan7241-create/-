@@ -31,6 +31,7 @@ const ADMIN_ROUTES: Record<string, AdminPermission[]> = {
   '/admin/allocation': ['allocation.read'],
   '/admin/receipts': ['receipts.read'],
   '/admin/deliveries': ['deliveries.read'],
+  '/admin/delivery-locations': ['deliveries.read'],
   '/admin/procurement': ['procurement.read'],
   '/admin/escalations': ['escalations.read'],
   '/admin/reports': ['reports.read'],

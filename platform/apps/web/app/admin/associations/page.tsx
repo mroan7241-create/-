@@ -130,19 +130,27 @@ export default function AdminAssociationsPage() {
     });
   }
 
-  async function openProfile(row: AssociationSummary) {
+  const openProfile = useCallback(async (id: string, signal?: AbortSignal) => {
     setProfileLoading(true);
     setListError(null);
     try {
       const [association, report] = await Promise.all([
-        apiFetch<AssociationSummary & { account?: { status: string; mustChangePassword: boolean; lastLoginAt: string | null } | null }>(`/associations/${row.id}`),
-        canAdmin(user, 'reports.read') ? getAdminReport({ associationId: row.id }) : Promise.resolve(null),
+        apiFetch<AssociationSummary & { account?: { status: string; mustChangePassword: boolean; lastLoginAt: string | null } | null }>(`/associations/${encodeURIComponent(id)}`, { signal }),
+        canAdmin(user, 'reports.read') ? getAdminReport({ associationId: id }).catch(() => null) : Promise.resolve(null),
       ]);
-      setProfile({ association, report });
+      if (!signal?.aborted) setProfile({ association, report });
     } catch (err) {
-      setListError(err instanceof ApiClientError ? err.message : 'تعذّر تحميل ملف الجمعية.');
-    } finally { setProfileLoading(false); }
-  }
+      if (!signal?.aborted) setListError(err instanceof ApiClientError ? err.message : 'تعذّر تحميل ملف الجمعية.');
+    } finally { if (!signal?.aborted) setProfileLoading(false); }
+  }, [user]);
+
+  useEffect(() => {
+    const id = initialQueryParam('profile');
+    if (!user || !id) return;
+    const controller = new AbortController();
+    void openProfile(id, controller.signal);
+    return () => controller.abort();
+  }, [user, openProfile]);
 
   if (guardLoading || !user) return null;
 
@@ -220,7 +228,7 @@ export default function AdminAssociationsPage() {
             )}
             {data?.items.map((row) => (
               <tr key={row.id}>
-                <td style={tdStyle}><button type="button" className="text-link" onClick={() => void openProfile(row)}>{row.name}</button></td>
+                <td style={tdStyle}><button type="button" className="text-link" onClick={() => void openProfile(row.id)}>{row.name}</button></td>
                 <td style={{ ...tdStyle, ...ltrStyle }}>{row.publicCode}</td>
                 <td style={tdStyle}>
                   {row.region} / {row.city}
