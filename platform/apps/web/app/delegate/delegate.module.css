@@ -106,3 +106,139 @@
 }
 
 .nextStop{margin-block-end:8px;color:#721436;font-size:.8rem;font-weight:700}
+
+.brandButton {
+  min-inline-size: 0;
+  text-align: start;
+  padding: 4px 0;
+  border: 0;
+  border-radius: 10px;
+  color: var(--brand);
+  background: transparent;
+  cursor: pointer;
+}
+.brandButton > span { min-inline-size: 0; overflow-wrap: anywhere; }
+.brandButton small { line-height: 1.45; }
+.landingShell { display: flex; flex-direction: column; }
+.landing {
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  align-content: center;
+  flex: 1;
+  min-block-size: min(540px, 70svh);
+  gap: clamp(20px, 4vw, 34px);
+  padding: clamp(22px, 5vw, 66px);
+  overflow: hidden;
+  border-radius: clamp(20px, 4vw, 33px);
+  color: #fff;
+  background:
+    radial-gradient(ellipse at 6% 0%, #a83b5e 0%, transparent 55%),
+    radial-gradient(ellipse at 100% 100%, #98664a 0%, transparent 48%),
+    linear-gradient(145deg, #681333, #440d26 74%);
+}
+.landing::before, .landing::after {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inline-size: clamp(200px, 38vw, 480px);
+  aspect-ratio: 1;
+  border: 1px solid #f8dec231;
+  border-radius: 50%;
+  pointer-events: none;
+}
+.landing::before { inset-block-start: -52%; inset-inline-start: -12%; }
+.landing::after { inset-block-end: -48%; inset-inline-end: -7%; }
+.landingMenu {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: clamp(10px, 2.3vw, 23px);
+  inline-size: 100%;
+  max-inline-size: 870px;
+  justify-self: center;
+}
+.landingTile {
+  font: inherit;
+  font-size: clamp(1.02rem, 2.6vw, 1.45rem);
+  font-weight: 740;
+  min-block-size: clamp(125px, 25vw, 211px);
+  min-inline-size: 0;
+  padding: clamp(12px, 2.8vw, 29px);
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  gap: 12px;
+  text-align: center;
+  overflow-wrap: anywhere;
+  color: #fff;
+  background: linear-gradient(145deg, #fff3, #fff1);
+  -webkit-backdrop-filter: blur(13px);
+  backdrop-filter: blur(13px);
+  box-shadow: inset 0 1px #fff2, 0 10px 28px #340b222e;
+  border: 1px solid #fff5;
+  border-radius: clamp(14px, 2.4vw, 24px);
+  cursor: pointer;
+  transition: background .15s ease, border-color .15s ease;
+}
+.landingTile:hover { background: #ffffff42; border-color: #ffe0ad9e; }
+.landingIcon {
+  display: grid;
+  place-items: center;
+  inline-size: 51px;
+  block-size: 51px;
+  color: #fff0d8;
+  background: #41102052;
+  border: 1px solid #f2d8b748;
+  border-radius: 14px;
+}
+.landingSupport {
+  inline-size: fit-content;
+  max-inline-size: 100%;
+  min-block-size: 46px;
+  justify-self: center;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  color: #fff3dd;
+  text-decoration: none;
+  padding: 7px 16px;
+  background: #3c0b2873;
+  border: 1px solid #fde1c059;
+  border-radius: 999px;
+  text-align: center;
+  font-size: .92rem;
+  font-weight: 650;
+}
+.landingSupport:hover { background: #3c0b28a8; }
+.landingSupport svg { flex: none; }
+.withDock { padding-block-end: calc(92px + env(safe-area-inset-bottom)); }
+.tabDock {
+  position: fixed;
+  z-index: 12;
+  inset-inline: 12px;
+  inset-block-end: max(9px, env(safe-area-inset-bottom));
+  width: min(100% - 24px, 1176px);
+  margin: 0 auto;
+  background: #fffefc;
+  box-shadow: 0 6px 25px #3f16312f;
+}
+.tabDock button { min-block-size: 50px; flex-wrap: wrap; gap: 4px 7px; }
+.tabDock button svg { flex: none; }
+.tabDock button span { overflow-wrap: anywhere; }
+@media (max-width: 520px) {
+  .top { gap: 8px; }
+  .brandButton { gap: 6px; font-size: clamp(.83rem, 4vw, 1rem); }
+  .brandButton img { inline-size: clamp(30px, 10vw, 43px); block-size: auto; }
+  .tools { gap: 4px; }
+  .tools .quiet { padding-inline: 7px; }
+  .landing { min-block-size: min(530px, 75svh); padding: 21px; }
+  .landingMenu { grid-template-columns: minmax(0, 1fr); }
+  .landingTile { grid-auto-flow: column; grid-template-columns: auto minmax(0, 1fr); justify-items: start; align-items: center; min-block-size: 76px; text-align: start; }
+  .landingIcon { inline-size: 44px; block-size: 44px; border-radius: 12px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .landingTile { transition: none; }
+}
+@media (min-width: 375px) and (max-width: 720px) {
+  .landingShell .tools .quiet span { display: inline; }
+}

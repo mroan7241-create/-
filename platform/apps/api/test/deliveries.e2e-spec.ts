@@ -110,7 +110,7 @@ describe('NODE-6 — مناديب وتسليمات (تكامل حقيقي)', () 
   /** مستفيد جاهز بالكامل للإسناد: مراجعة معتمدة + تخصيص تلقائي حقيقي يكمله (NODE-5). */
   async function readyBeneficiary(): Promise<string> {
     await stockWarehouse(fx.associationAId, DeviceType.REFRIGERATOR, 1, assocACookie);
-    const { id, needIds } = await createBeneficiary(app, assocACookie, { associationId: fx.associationAId, deviceTypes: [DeviceType.REFRIGERATOR] });
+    const { id, needIds } = await createBeneficiary(app, assocACookie, { associationId: fx.associationAId, needPriority: 1, deviceTypes: [DeviceType.REFRIGERATOR] });
     const res = await http()
       .post(`/api/v1/beneficiaries/${id}/review`)
       .set('Cookie', adminCookie)
@@ -255,18 +255,22 @@ describe('NODE-6 — مناديب وتسليمات (تكامل حقيقي)', () 
       .send({ opId: newOpId('handover') })
       .expect(201);
 
+    const scheduledFor = new Date(Date.now() + 86_400_000).toISOString();
     const failRes = await http()
       .post(`/api/v1/deliveries/${missionId}/fail`)
       .set('Cookie', delegateCookie)
-      .send({ failureReason: 'NO_ANSWER', notes: 'لا يرد', opId: newOpId('fail') });
+      .send({ failureReason: 'NO_ANSWER', notes: 'لا يرد', scheduledFor, appointmentKind: 'EXACT', appointmentSource: 'DELEGATE', opId: newOpId('fail') });
     expect(failRes.status).toBe(201);
 
     let mission = await prisma.deliveryMission.findUniqueOrThrow({ where: { id: missionId } });
-    expect(mission.status).toBe(DeliveryStatus.DELIVERY_FAILED);
+    expect(mission.status).toBe(DeliveryStatus.DEFERRED);
+    expect(mission.scheduledFor?.toISOString()).toBe(scheduledFor);
+    const tomorrow = await http().get('/api/v1/deliveries/delegate-portal?routeDay=tomorrow').set('Cookie', delegateCookie).expect(200);
+    expect(tomorrow.body.route.items).toEqual(expect.arrayContaining([expect.objectContaining({ id: missionId })]));
     const deviceDuringFail = await prisma.deviceUnit.findFirstOrThrow({ where: { associationId: fx.associationAId } });
     expect(deviceDuringFail.status).toBe(DeviceStatus.WITH_DELEGATE); // لم يُعَد للمستودع
 
-    const retryRes = await http().post(`/api/v1/deliveries/${missionId}/retry`).set('Cookie', delegateCookie).send({ opId: newOpId('retry') });
+    const retryRes = await http().post(`/api/v1/deliveries/${missionId}/resume`).set('Cookie', delegateCookie).send({ opId: newOpId('retry') });
     expect(retryRes.status).toBe(201);
     mission = await prisma.deliveryMission.findUniqueOrThrow({ where: { id: missionId } });
     expect(mission.status).toBe(DeliveryStatus.OUT_WITH_DELEGATE);
@@ -285,8 +289,32 @@ describe('NODE-6 — مناديب وتسليمات (تكامل حقيقي)', () 
     expect(attempts.map((a) => a.status)).toEqual([DeliveryStatus.DELIVERY_FAILED, DeliveryStatus.DELIVERY_CLOSED]); // السجل تراكمي، لا يُمحى شيء
   });
 
+  it('يسمح لإدارة الزاد بإسناد شحنة لمندوب جمعية أخرى ويعزل بيانات الشحنة بين الجمعيتين', async () => {
+    const beneficiaryId = await readyBeneficiary();
+    const assocBCookie = await loginAs(app, fx.assocBEmail, fx.assocBPassword);
+    const created = await http().post('/api/v1/delegates').set('Cookie', assocBCookie)
+      .send({ name: 'مندوب الجمعية الثانية', phone: '0500000003', opId: newOpId('delegate-b') }).expect(201);
+    const delegateId = created.body.delegateId;
+    const login = await http().post('/api/v1/auth/login').send({ type: 'delegate', code: created.body.accessCode }).expect(200);
+    const cookie = login.headers['set-cookie'][0].split(';')[0];
+
+    await http().post('/api/v1/deliveries/assign').set('Cookie', assocACookie)
+      .send({ beneficiaryId, delegateId, opId: newOpId('assign-local') }).expect(409);
+    const assigned = await http().post('/api/v1/deliveries/assign').set('Cookie', adminCookie)
+      .send({ beneficiaryId, delegateId, opId: newOpId('assign-admin') }).expect(201);
+    const missionId = assigned.body.missionId;
+    const missionUrl = `/api/v1/deliveries/${missionId}`;
+    await http().get(missionUrl).set('Cookie', assocACookie).expect(200);
+    await http().get(missionUrl).set('Cookie', assocBCookie).expect(404);
+    await http().get(missionUrl).set('Cookie', cookie).expect(200);
+    await http().post(`${missionUrl}/confirm-handover`).set('Cookie', cookie)
+      .send({ opId: newOpId('handover') }).expect(201);
+    const mission = await prisma.deliveryMission.findUniqueOrThrow({ where: { id: missionId } });
+    expect(mission).toMatchObject({ associationId: fx.associationAId, delegateAccountId: delegateId, status: DeliveryStatus.OUT_WITH_DELEGATE });
+  });
+
   it('يرفض الإسناد قبل اكتمال التخصيص التلقائي (لا مخزون بعد)', async () => {
-    const { id: beneficiaryId, needIds } = await createBeneficiary(app, assocACookie, { associationId: fx.associationAId, deviceTypes: [DeviceType.REFRIGERATOR] });
+    const { id: beneficiaryId, needIds } = await createBeneficiary(app, assocACookie, { associationId: fx.associationAId, needPriority: 1, deviceTypes: [DeviceType.REFRIGERATOR] });
     await http()
       .post(`/api/v1/beneficiaries/${beneficiaryId}/review`)
       .set('Cookie', adminCookie)

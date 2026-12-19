@@ -16,6 +16,7 @@ import styles from './delegate.module.css';
 
 type Mission = DeliveryMissionSummary;
 type Tab = 'route' | 'tasks' | 'history';
+type View = 'home' | Tab;
 type Day = 'today' | 'tomorrow' | 'other';
 type Portal = { active: Paginated<Mission>; history: Paginated<Mission>; route?: { items: Mission[]; total: number; limit: number } };
 const tabs = [{ key: 'route', icon: Route }, { key: 'tasks', icon: ClipboardList }, { key: 'history', icon: ClockArrowUp }] as const;
@@ -36,7 +37,8 @@ export default function DelegatePortalPage() {
   const businessDay = riyadhDate(new Date(now));
   const [locale, setLocale] = useState<Locale>('ar');
   const [localeReady, setLocaleReady] = useState(false);
-  const [tab, setTab] = useState<Tab>('route');
+  const [tab, setTab] = useState<View>('home');
+  const sectionOpen = tab !== 'home';
   const [day, setDay] = useState<Day>('today');
   const [otherDate, setOtherDate] = useState('');
   const [activePage, setActivePage] = useState(1);
@@ -58,6 +60,22 @@ export default function DelegatePortalPage() {
   const formattedDate = new Intl.DateTimeFormat(locales[locale], {
     weekday: 'short', day: 'numeric', month: 'short', year: 'numeric', timeZone: 'Asia/Riyadh',
   });
+
+  useEffect(() => {
+    function restoreView() {
+      const section = tabs.find(({ key }) => window.location.hash === '#' + key);
+      setTab(section?.key ?? 'home');
+      setFeedback(undefined);
+      setTour(false);
+      setDialog(undefined);
+    }
+    if (!window.location.hash && new URLSearchParams(window.location.search).get('tour') === '1') {
+      window.history.replaceState(null, '', window.location.pathname + window.location.search + '#route');
+    }
+    restoreView();
+    window.addEventListener('popstate', restoreView);
+    return () => window.removeEventListener('popstate', restoreView);
+  }, []);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 60_000);
@@ -93,28 +111,28 @@ export default function DelegatePortalPage() {
   }, [activePage, historyPage, day, routeKey]);
 
   useEffect(() => {
-    if (user) void load();
+    if (user && sectionOpen) void load();
     return () => request.current?.abort();
-  }, [user, load, businessDay]);
+  }, [user, sectionOpen, load, businessDay]);
 
   useEffect(() => {
     setOffline(!navigator.onLine);
     function disconnected() { setOffline(true); }
-    function connected() { setOffline(false); if (user) void load(); }
+    function connected() { setOffline(false); if (user && sectionOpen) void load(); }
     window.addEventListener('offline', disconnected);
     window.addEventListener('online', connected);
     return () => { window.removeEventListener('offline', disconnected); window.removeEventListener('online', connected); };
-  }, [load, user]);
+  }, [load, sectionOpen, user]);
 
   useEffect(() => {
-    if (!data || !localeReady || initialTour.current) return;
+    if (tab !== 'route' || !data || !localeReady || initialTour.current) return;
     initialTour.current = true;
     if (new URLSearchParams(window.location.search).get('tour') === '1') {
       setTour(true);
       return;
     }
     try { setTour(!localStorage.getItem(tourStorage)); } catch { setTour(true); }
-  }, [data, localeReady]);
+  }, [data, localeReady, tab]);
 
   const findCurrentLocation = useCallback((quiet = false) => {
     if (!quiet) setFeedback(undefined);
@@ -133,13 +151,13 @@ export default function DelegatePortalPage() {
   }, []);
 
   useEffect(() => {
-    if (!user || !navigator.permissions?.query) return;
+    if (tab !== 'route' || !user || !navigator.permissions?.query) return;
     let active = true;
     void navigator.permissions.query({ name: 'geolocation' }).then(({ state }) => {
       if (active && state === 'granted') findCurrentLocation(true);
     }).catch(() => { /* The menu remains available if permission status cannot be read. */ });
     return () => { active = false; };
-  }, [user, findCurrentLocation]);
+  }, [user, tab, findCurrentLocation]);
 
   const route = data?.routeKey === routeKey ? data.portal.route : undefined;
   const routes = useMemo(() => {
@@ -155,6 +173,16 @@ export default function DelegatePortalPage() {
   const links = tooMany ? [] : buildGoogleMapsSegments(routes.ordered, origin);
   const pageData = data && (tab === 'tasks' && data.activePage === activePage ? data.portal.active : tab === 'history' && data.historyPage === historyPage ? data.portal.history : undefined);
   const shownDay = day === 'other' && otherDate ? new Date(otherDate + 'T12:00:00+03:00') : new Date(now + (day === 'tomorrow' ? 86_400_000 : 0));
+
+  function openView(view: View) {
+    if (view === tab) return;
+    const hash = view === 'home' ? '' : '#' + view;
+    window.history.pushState(null, '', window.location.pathname + window.location.search + hash);
+    setTab(view);
+    setFeedback(undefined);
+    setDialog(undefined);
+    window.scrollTo(0, 0);
+  }
 
   function closeTour() {
     try { localStorage.setItem(tourStorage, 'seen'); } catch { /* private browser */ }
@@ -189,21 +217,34 @@ export default function DelegatePortalPage() {
   }
 
   if (!user || !localeReady) return <main className={styles.shell} aria-busy="true"><p role="status">{t('loading')}</p></main>;
-  return <main className={styles.shell} dir={locale === 'en' ? 'ltr' : 'rtl'} lang={locale}>
+  return <main className={`${styles.shell} ${sectionOpen ? styles.withDock : styles.landingShell}`} dir={locale === 'en' ? 'ltr' : 'rtl'} lang={locale}>
     <header className={styles.top}>
-      <div className={styles.brand}><Image src="/brand/zadLogo.png" width={51} height={48} alt={t('brand')} priority /><span>{t('title')}<small><bdi>{user.name}</bdi></small></span></div>
+      <button type="button" className={`${styles.brand} ${styles.brandButton}`} aria-label={t('home')}
+        onClick={() => openView('home')}>
+        <Image src="/brand/zadLogo.png" width={51} height={48} alt="" priority />
+        <span>{t('title')}<small>{t('welcome')} <bdi>{user.name}</bdi></small></span>
+      </button>
       <div className={styles.tools}>
         <DelegateLanguagePicker locale={locale} onChange={changeLocale} />
-        <button className={styles.quiet} type="button" title={t('tour')} aria-label={t('tour')} onClick={() => { setTab('route'); setTour(true); }}><CircleHelp size={17} aria-hidden="true" /></button>
+        {sectionOpen && <button className={styles.quiet} type="button" title={t('tour')} aria-label={t('tour')} onClick={() => { openView('route'); setTour(true); }}><CircleHelp size={17} aria-hidden="true" /></button>}
         <button type="button" className={styles.quiet} title={t('logout')} aria-label={t('logout')} disabled={busy} onClick={async () => {
           setBusy(true); const error = await finishLogout(logout, () => router.push('/login')); if (error) setFeedback('error'); setBusy(false);
         }}><LogOut size={17} aria-hidden="true" /><span>{t('logout')}</span></button>
       </div>
     </header>
-    <nav className={styles.tabs} id="delegate-tabs" aria-label={t('title')}>{tabs.map(({ key, icon: Icon }) => <button key={key} type="button" aria-current={key === tab ? 'page' : undefined} onClick={() => { setTab(key); setFeedback(undefined); }}><Icon size={19} aria-hidden="true" />{t(key)}</button>)}</nav>
     {offline && <p className={styles.feedback} role="status">{t('offline')}</p>}
     {feedback && <div className={styles.feedback} role="status">{t(feedback)}</div>}
-    {loadFailed && <div className={styles.feedback} role="alert">{t('error')} <button type="button" className={styles.quiet} onClick={() => void load()}>{t('retry')}</button></div>}
+    {sectionOpen && loadFailed && <div className={styles.feedback} role="alert">{t('error')} <button type="button" className={styles.quiet} onClick={() => void load()}>{t('retry')}</button></div>}
+
+    {tab === 'home' && <section className={styles.landing} aria-label={t('title')}>
+      <nav className={styles.landingMenu} aria-label={t('title')}>
+        {tabs.map(({ key, icon: Icon }) => <button key={key} type="button" className={styles.landingTile} onClick={() => openView(key)}>
+          <span className={styles.landingIcon}><Icon size={26} aria-hidden="true" /></span>
+          <span>{t(key)}</span>
+        </button>)}
+      </nav>
+      <a href="tel:+966534494683" className={styles.landingSupport}><Phone size={17} aria-hidden="true" />{t('zaadHelp')}</a>
+    </section>}
 
     {tab === 'route' && <>
       <section className={styles.hero} aria-labelledby="routes-title">
@@ -247,7 +288,7 @@ export default function DelegatePortalPage() {
       </section>
     </>}
 
-    {tab !== 'route' && <section className={styles.listPanel} aria-labelledby="list-title">
+    {(tab === 'tasks' || tab === 'history') && <section className={styles.listPanel} aria-labelledby="list-title">
       <div className={styles.sectionTop}><h1 id="list-title">{t(tab === 'tasks' ? 'active' : 'history')}</h1>{pageData && <strong className={styles.count}>{fmt.format(pageData.total)}</strong>}</div>
       {!pageData && !loadFailed && <p className={styles.empty} role="status">{t('loading')}</p>}
       {pageData?.items.length === 0 && <p className={styles.empty}>{t(tab === 'history' ? 'noHistory' : 'noTasks')}</p>}
@@ -258,6 +299,11 @@ export default function DelegatePortalPage() {
         <button type="button" className={styles.quiet} disabled={pageData.page >= pageData.totalPages} onClick={() => (tab === 'tasks' ? setActivePage : setHistoryPage)(pageData.page + 1)}>{t('more')}</button>
       </div>}
     </section>}
+    {sectionOpen && <nav className={`${styles.tabs} ${styles.tabDock}`} id="delegate-tabs" aria-label={t('title')}>
+      {tabs.map(({ key, icon: Icon }) => <button key={key} type="button" aria-current={key === tab ? 'page' : undefined} onClick={() => openView(key)}>
+        <Icon size={19} aria-hidden="true" /><span>{t(key)}</span>
+      </button>)}
+    </nav>}
     {dialog && <MissionDialog key={`${dialog.mission.id}:${dialog.action}`} {...dialog} locale={locale} close={() => setDialog(undefined)} done={async () => { setFeedback(dialog.action === 'fail' ? 'appointmentSaved' : 'success'); setDialog(undefined); await load(); }} />}
     {tour && <DelegateTour locale={locale} onLocaleChange={changeLocale} close={closeTour} />}
   </main>;
