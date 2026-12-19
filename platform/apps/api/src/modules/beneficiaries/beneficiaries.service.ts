@@ -33,6 +33,7 @@ import {
 } from './beneficiary-location.util';
 import { acquirePhoneLocks } from './beneficiary-phone-lock.util';
 import { parseXlsxBeneficiaryRows, parseXlsxRowToImportRow } from './xlsx-import.util';
+import { deliveryLocationCohort, deliveryLocationWorkbook, locationCollectionOpen, locationTestAssociation, LOCATION_ROWS_LIMIT, readDeliveryLocationWorkbook, resolveDeliveryPoint } from './delivery-location.util';
 import { validateNeedPriority, validateThreeDeviceReason } from './beneficiary-onboarding.util';
 import { ALLOCATION_TRIGGER_PORT, type AllocationTriggerPort } from '../allocation/allocation-trigger.port';
 import type { AuthContext } from '../auth/auth.types';
@@ -131,6 +132,88 @@ export class BeneficiariesService {
     private readonly audit: AuditService,
     @Inject(ALLOCATION_TRIGGER_PORT) private readonly allocationTrigger: AllocationTriggerPort,
   ) {}
+
+  private async deliveryLocationScope(ctx: AuthContext) {
+    if (ctx.role !== AccountRole.ASSOCIATION || !ctx.associationId) throw authForbidden();
+    const association = await prisma.association.findFirst({
+      where: { id: ctx.associationId, archivedAt: null, status: 'ACTIVE' },
+      select: { id: true, name: true, participation: { select: { status: true, application: { select: { publicCode: true } } } } },
+    });
+    if (!association || !locationCollectionOpen(association.participation?.status)) {
+      throw new ApiError('LOCATION_COLLECTION_CLOSED', 'استكمال المواقع يتطلب مشاركة نشطة. تواصلوا مع فريق مشروع الأجهزة لتأكيد حالة مشاركة جمعيتكم.', 403);
+    }
+    return deliveryLocationCohort(association.id, locationTestAssociation(association.name, association.participation?.application?.publicCode));
+  }
+
+  async listDeliveryLocations(ctx: AuthContext) {
+    return prisma.beneficiary.findMany({
+      where: await this.deliveryLocationScope(ctx),
+      orderBy: [{ needPriority: 'asc' }, { publicCode: 'asc' }],
+      select: { id: true, publicCode: true, name: true, phone: true, city: true, latitude: true, longitude: true, locationUpdatedAt: true },
+    });
+  }
+
+  async downloadDeliveryLocations(ctx: AuthContext) {
+    const where = await this.deliveryLocationScope(ctx);
+    const rows = await prisma.beneficiary.findMany({
+      where: { ...where, OR: [{ latitude: null }, { longitude: null }] },
+      orderBy: [{ needPriority: 'asc' }, { publicCode: 'asc' }],
+      take: LOCATION_ROWS_LIMIT,
+      select: { publicCode: true, name: true, phone: true },
+    });
+    return deliveryLocationWorkbook(rows);
+  }
+
+  async previewDeliveryLocation(ctx: AuthContext, link: string) {
+    await this.deliveryLocationScope(ctx);
+    try {
+      return await resolveDeliveryPoint(link);
+    } catch (error) {
+      if (error instanceof ApiError) throw error;
+      throw new ApiError('LOCATION_LINK_UNREADABLE', 'تعذّر قراءة الدبوس. انسخ رابط مشاركة الموقع من خرائط Google وأعد المحاولة', 400);
+    }
+  }
+
+  async previewDeliveryLocationsFile(ctx: AuthContext, buffer: Buffer) {
+    const beneficiaries = new Map((await this.listDeliveryLocations(ctx)).map(row => [row.publicCode, row]));
+    const items = await readDeliveryLocationWorkbook(buffer);
+    const counts = new Map<string, number>();
+    for (const item of items) {
+      if (item.populated && item.code) counts.set(item.code, (counts.get(item.code) ?? 0) + 1);
+    }
+
+    const lookupDeadline = AbortSignal.timeout(15_000);
+    const previewRow = async ({ row, code, link, populated }: (typeof items)[number]) => {
+      if (!populated) return { row, code, status: 'empty' as const, error: 'لم يُضف رابط في عمود خرائط Google لهذا الصف.' };
+      if (!code) return { row, status: 'invalid' as const, error: 'رقم المستفيد فارغ. انسخه من قالب الجمعية.' };
+      const target = beneficiaries.get(code);
+      if (!target) return { row, code, status: 'invalid' as const, error: 'رقم المستفيد غير موجود في قائمة جمعيتكم. راجعوا الرقم في القالب المحدث.' };
+      const entry = { row, code, name: target.name };
+      if (counts.get(code)! > 1) return { ...entry, status: 'invalid' as const, error: 'رقم المستفيد مكرر. اتركوا رابطًا واحدًا لهذا المستفيد.' };
+      if (locationConfirmed(target)) return { ...entry, status: 'already_saved' as const, error: 'الموقع محفوظ مسبقًا. يمكن تصحيحه من بطاقة المستفيد.' };
+      try {
+        if (!link) return { ...entry, status: 'invalid' as const, error: 'تعذّر قراءة خلية الرابط. الصقوا رابط خرائط Google نفسه في الخلية.' };
+        const point = await resolveDeliveryPoint(link, lookupDeadline);
+        return { ...entry, status: 'ready' as const, ...point, id: target.id, version: target.locationUpdatedAt?.toISOString() ?? null };
+      } catch (error) {
+        return { ...entry, status: 'invalid' as const, error: error instanceof ApiError ? error.message : 'تعذّرت قراءة الرابط. أعيدوا نسخ رابط الدبوس من خرائط Google.' };
+      }
+    };
+
+    const result = new Array<Awaited<ReturnType<typeof previewRow>>>(items.length);
+    const pending = items.entries();
+    // Each worker takes the next row as soon as it finishes. Keep the file's order in the response.
+    await Promise.all(Array.from({ length: Math.min(8, items.length) }, async () => {
+      for (const [index, item] of pending) result[index] = await previewRow(item);
+    }));
+    return result;
+  }
+
+  async saveDeliveryLocation(ctx: AuthContext, id: string, input: { lat: number; lng: number; source: 'MAP' | 'IMPORT'; opId: string; version: string | null }) {
+    const scope = await this.deliveryLocationScope(ctx);
+    if (input.lat === 0 && input.lng === 0) throw new ApiError('LOCATION_PIN_REQUIRED', 'حدّد دبوس مدخل منزل المستفيد', 400);
+    return this.updateBeneficiaryLocation(ctx, id, { ...input, locationSource: input.source }, { scope, version: input.version, missingOnly: input.source === 'IMPORT' });
+  }
 
   async cleanupTestImport(ctx: AuthContext, beneficiaryIds: string[]) {
     const denied = () => new ApiError('TEST_IMPORT_SCOPE_INVALID', 'الحذف مخصص لدفعة الاختبار الموثقة في جمعية تجربة فقط', 403);
@@ -730,16 +813,20 @@ export class BeneficiariesService {
    * هذا المسار). المسار الوحيد المفتوح لدور DELEGATE في وحدة المستفيدين
    * كلها. مقفَل تمامًا لمستفيد اكتمل تسليمه.
    */
-  async updateBeneficiaryLocation(ctx: AuthContext, id: string, input: { lat: number; lng: number; locationSource?: string; opId: string }) {
+  async updateBeneficiaryLocation(ctx: AuthContext, id: string, input: { lat: number; lng: number; locationSource?: string; opId: string }, expected?: { scope: Prisma.BeneficiaryWhereInput; version: string | null; missingOnly: boolean }) {
     const outcome = await prisma.$transaction(async (tx) => {
       const claim = await this.idempotency.claim<{ ok: true }>(tx, ctx.accountId, 'beneficiary-location-update', input.opId, { id, lat: input.lat, lng: input.lng });
       if (!claim.claimed) return { replayed: true as const, response: claim.existingResponse! };
 
       await this.lockParticipationForBeneficiaryWrite(tx, ctx, id);
-      const beneficiary = await tx.beneficiary.findFirst({ where: { id, archivedAt: null } });
+      if (expected && !(await this.lockBeneficiary(tx, id, ctx.associationId!))) throw beneficiaryNotFound();
+      const beneficiary = await tx.beneficiary.findFirst({ where: { ...expected?.scope, id, archivedAt: null } });
       if (!beneficiary) throw beneficiaryNotFound();
 
       await this.assertLocationUpdatePermission(tx, ctx, beneficiary.associationId, beneficiary.id);
+      if (expected && ((beneficiary.locationUpdatedAt?.toISOString() ?? null) !== expected.version || (expected.missingOnly && locationConfirmed(beneficiary)))) {
+        throw new ApiError('LOCATION_CHANGED', 'تغيّر الموقع منذ المعاينة. حدّث القائمة وأعد المحاولة', 409);
+      }
 
       const location = buildLocationWrite(input, beneficiary, new Date());
       await tx.beneficiary.update({ where: { id }, data: location });
@@ -1215,7 +1302,7 @@ export class BeneficiariesService {
     await lockParticipationForOperationalWrite(tx, beneficiary.associationId);
   }
 
-  private async lockBeneficiary(tx: Prisma.TransactionClient, id: string) {
+  private async lockBeneficiary(tx: Prisma.TransactionClient, id: string, associationId?: string) {
     const rows = await tx.$queryRaw<
       {
         id: string;
@@ -1228,7 +1315,9 @@ export class BeneficiariesService {
       }[]
     >`
       SELECT id, review_status, association_id, latitude, longitude, need_priority, three_device_reason
-      FROM beneficiaries WHERE id = ${id}::uuid AND archived_at IS NULL FOR UPDATE
+      FROM beneficiaries WHERE id = ${id}::uuid AND archived_at IS NULL
+        ${associationId ? Prisma.sql`AND association_id = ${associationId}::uuid` : Prisma.empty}
+      FOR UPDATE
     `;
     return rows[0] ?? null;
   }
