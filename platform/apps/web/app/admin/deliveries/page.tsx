@@ -1,11 +1,14 @@
 'use client';
 
 import Link from 'next/link';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ApiClientError,
   DELIVERY_STATUS_LABELS,
   assignDelegate,
+  listDeliveryAssignmentCandidates,
+  newOpId,
+  type DeliveryAssignmentCandidate,
   listDeliveries,
   retryDelivery,
   type DeliveryMissionSummary,
@@ -16,7 +19,6 @@ import { useRoleGuard } from '../../lib/use-role-guard';
 import { canAdmin, canAdminAll } from '../../lib/admin-access';
 import { AppShell } from '../../components/AppShell';
 import { AssociationSelect } from '../../lib/association-select';
-import { BeneficiarySelect } from '../../lib/beneficiary-select';
 import { DelegateSelect } from '../../lib/delegate-select';
 import { initialQueryParam } from '../../lib/query';
 import { cardStyle, errorStyle, inputStyle, labelStyle, mutedStyle, primaryButtonStyle, secondaryButtonStyle, statusBadgeStyle, successStyle, tableStyle, tdStyle, thStyle } from '../../lib/ui';
@@ -126,6 +128,7 @@ export default function AdminDeliveriesPage() {
 
       {canAdminAll(user, ['deliveries.manage', 'associations.read', 'beneficiaries.read', 'delegates.read']) && showAssign && (
         <AssignModal
+          fullAccess={user.adminFullAccess === true}
           onClose={() => setShowAssign(false)}
           onDone={(message) => {
             setShowAssign(false);
@@ -138,57 +141,104 @@ export default function AdminDeliveriesPage() {
   );
 }
 
-function AssignModal({ onClose, onDone }: { onClose: () => void; onDone: (message: string) => void }) {
+function AssignModal({ fullAccess, onClose, onDone }: { fullAccess: boolean; onClose: () => void; onDone: (message: string) => void }) {
   const [associationId, setAssociationId] = useState('');
-  const [beneficiaryId, setBeneficiaryId] = useState('');
   const [delegateId, setDelegateId] = useState('');
+  const [selection, setSelection] = useState<Record<string, DeliveryAssignmentCandidate>>({});
+  const [exception, setException] = useState<DeliveryAssignmentCandidate>();
+  const [exceptionReason, setExceptionReason] = useState('');
+  const [data, setData] = useState<Paginated<DeliveryAssignmentCandidate>>();
+  const [page, setPage] = useState(1);
+  const [query, setQuery] = useState('');
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
+  const submitting = useRef(false);
+  const operations = useRef(new Map<string, string>());
+  const selected = Object.values(selection);
+  const limit = 25;
 
-  async function submit(e: React.FormEvent) {
-    e.preventDefault();
-    setError('');
-    setBusy(true);
+  useEffect(() => {
+    if (!associationId) return;
+    const controller = new AbortController();
+    const timer = setTimeout(async () => {
+      try { setData(await listDeliveryAssignmentCandidates(associationId, page, query, controller.signal)); }
+      catch (caught) { if (!controller.signal.aborted) setError(caught instanceof ApiClientError ? caught.message : 'تعذّر تحميل المستفيدين الجاهزين.'); }
+    }, query ? 220 : 0);
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [associationId, page, query]);
+
+  function changeAssociation(id: string) {
+    setAssociationId(id); setDelegateId(''); setSelection({}); setException(undefined); setExceptionReason(''); setData(undefined); setPage(1); setQuery(''); setError(''); setNotice('');
+  }
+  function toggle(candidate: DeliveryAssignmentCandidate) {
+    setSelection((current) => {
+      const copy = { ...current };
+      if (copy[candidate.id]) delete copy[candidate.id];
+      else if (Object.keys(copy).length < limit) copy[candidate.id] = candidate;
+      return copy;
+    });
+  }
+  async function submit(event: React.FormEvent) {
+    event.preventDefault();
+    const reason = exceptionReason.trim();
+    const assignments = exception ? [exception] : selected;
+    if (submitting.current || !associationId || !delegateId || !assignments.length || (exception && reason.length < 10)) return;
+    submitting.current = true;
+    setBusy(true); setError(''); setNotice('');
+    const failures: string[] = [];
+    const succeeded: string[] = [];
     try {
-      await assignDelegate(beneficiaryId, delegateId);
-      onDone('تم إسناد المندوب — العهدة بانتظار تأكيد استلامه.');
-    } catch (err) {
-      setError(err instanceof ApiClientError ? err.message : 'تعذّر الإسناد.');
-    } finally {
-      setBusy(false);
-    }
+      for (const candidate of assignments) {
+        const key = `${delegateId}:${candidate.id}:${exception ? reason : ''}`;
+        const opId = operations.current.get(key) ?? newOpId();
+        operations.current.set(key, opId);
+        try { await assignDelegate(candidate.id, delegateId, opId, exception ? reason : undefined); succeeded.push(candidate.id); }
+        catch (caught) { failures.push(`${candidate.name} · ${caught instanceof ApiClientError ? caught.message : 'تعذّر الإسناد'}`); }
+      }
+      if (!failures.length) { onDone(`تم إسناد ${succeeded.length} مهمة. تنتقل العهدة بعد تأكيد استلام المندوب.`); return; }
+      setSelection(Object.fromEntries(selected.filter((row) => !succeeded.includes(row.id)).map((row) => [row.id, row])));
+      if (!exception) setNotice(`تم إسناد ${succeeded.length} من ${selected.length}. بقيت الحالات المتعثرة محددة.`);
+      setError(failures.join('\n'));
+      try { setData(await listDeliveryAssignmentCandidates(associationId, page, query)); } catch { /* status is already available */ }
+    } finally { submitting.current = false; setBusy(false); }
   }
 
-  return (
-    <div style={{ position: 'fixed', inset: 0, background: 'rgba(42,20,32,0.55)', display: 'flex', alignItems: 'flex-start', justifyContent: 'center', padding: 20, overflowY: 'auto', zIndex: 50 }}>
-      <form onSubmit={submit} style={{ ...cardStyle, maxWidth: 480, width: '100%', margin: '32px 0', display: 'flex', flexDirection: 'column', gap: 14 }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <h2 style={{ fontSize: 19 }}>إسناد مندوب</h2>
-          <button type="button" style={secondaryButtonStyle} onClick={onClose}>إغلاق</button>
-        </div>
-        <p style={mutedStyle}>يظهر المستفيدون المعتمَدون فقط. الإسناد يتطلب اكتمال تخصيص كل احتياجاتهم أولًا (تلقائيًا بعد توفّر المخزون).</p>
-
-        <label style={labelStyle}>
-          الجمعية (لتضييق البحث)
-          <AssociationSelect value={associationId} onChange={(id) => { setAssociationId(id); setBeneficiaryId(''); setDelegateId(''); }} />
-        </label>
-
-        <label style={labelStyle}>
-          المستفيد
-          <BeneficiarySelect value={beneficiaryId} onChange={(id) => setBeneficiaryId(id)} associationId={associationId || undefined} />
-        </label>
-
-        <label style={labelStyle}>
-          المندوب
-          <DelegateSelect value={delegateId} onChange={(id) => setDelegateId(id)} associationId={associationId || undefined} />
-        </label>
-
-        {error && <p role="alert" style={errorStyle}>{error}</p>}
-
-        <button type="submit" disabled={!beneficiaryId || !delegateId || busy} style={primaryButtonStyle}>
-          {busy ? 'جارٍ الإسناد…' : 'إسناد'}
-        </button>
-      </form>
-    </div>
-  );
+  return <div style={{ position: 'fixed', inset: 0, background: 'rgba(42,20,32,0.55)', display: 'flex', alignItems: 'flex-start', justifyContent: 'center', padding: 20, overflowY: 'auto', zIndex: 50 }}>
+    <form aria-labelledby="admin-assignment-title" role="dialog" aria-modal="true" onSubmit={submit} style={{ ...cardStyle, maxWidth: 720, width: '100%', margin: '22px 0', display: 'grid', gap: 14 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+        <h2 id="admin-assignment-title" style={{ fontSize: 19 }}>إسناد مهام التسليم</h2>
+        <button type="button" style={secondaryButtonStyle} onClick={onClose} disabled={busy}>إغلاق</button>
+      </div>
+      <fieldset disabled={busy} style={{ display: 'grid', gap: 12, border: 0, minWidth: 0, padding: 0 }}>
+        <label style={labelStyle}>الجمعية<AssociationSelect value={associationId} onChange={changeAssociation} /></label>
+        {associationId && <>
+          <div style={labelStyle}><span>المندوب</span><DelegateSelect key={associationId} value={delegateId} onChange={setDelegateId} associationId={fullAccess ? undefined : associationId} showCode /></div>
+          <label style={labelStyle}>المستفيدون المخصصة لهم أجهزة<input style={inputStyle} value={query} placeholder="ابحث بالاسم أو الرقم أو المدينة أو الحي" onChange={(event) => { setQuery(event.target.value); setPage(1); setData(undefined); setError(''); }} /></label>
+          <p role="status" style={mutedStyle}>{selected.length} محددة من أصل {data?.total ?? '…'} مطابقة · {selected.reduce((total, row) => total + row.devices, 0)} جهاز</p>
+          {data?.items.length === 0 && <p style={mutedStyle}>لا توجد أسر جاهزة تطابق البحث.</p>}
+          <div style={{ display: 'grid', gap: 6, maxHeight: 270, overflowY: 'auto' }}>{data?.items.map((row) => <div key={row.id} style={{ display: 'flex', gap: 8, alignItems: 'center', justifyContent: 'space-between', padding: '7px 9px', border: '1px solid var(--line)', borderRadius: 7 }}>
+            <label style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+              <input type="checkbox" checked={!!selection[row.id]} disabled={Boolean(exception) || !row.hasPhone || (!selection[row.id] && selected.length >= limit)} onChange={() => toggle(row)} />
+              <span><strong>{row.name}</strong><br /><span style={mutedStyle}>{row.city}{row.district ? ` · ${row.district}` : ''} · {row.devices} جهاز{row.hasLocation ? '' : ' · الموقع ناقص'}{row.hasPhone ? '' : ' · يلزم رقم جوال صحيح'}</span></span>
+            </label>
+            {fullAccess && !row.hasPhone && <button type="button" style={secondaryButtonStyle} disabled={Boolean(exception) || selected.length > 0} onClick={() => { setException(row); setExceptionReason(''); setError(''); }}>إسناد استثنائي</button>}
+          </div>)}</div>
+          {(data?.totalPages ?? 0) > 1 && <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <button type="button" style={secondaryButtonStyle} disabled={page <= 1} onClick={() => { setPage(page - 1); setData(undefined); }}>السابق</button>
+            <span style={mutedStyle}>{page} / {data?.totalPages}</span>
+            <button type="button" style={secondaryButtonStyle} disabled={page >= (data?.totalPages ?? 1)} onClick={() => { setPage(page + 1); setData(undefined); }}>التالي</button>
+          </div>}
+        </>}
+        {exception && <div style={{ ...cardStyle, display: 'grid', gap: 8 }}>
+          <strong>إسناد استثنائي لحالة واحدة · {exception.name}</strong>
+          <label style={labelStyle}>سبب الاستثناء وطريقة التنسيق مع الأسرة<textarea style={inputStyle} rows={2} required minLength={10} maxLength={500} value={exceptionReason} onChange={(event) => setExceptionReason(event.target.value)} /></label>
+          <button type="button" style={secondaryButtonStyle} onClick={() => { setException(undefined); setExceptionReason(''); setError(''); }}>إلغاء الاستثناء</button>
+        </div>}
+      </fieldset>
+      {notice && <p role="status" style={successStyle}>{notice}</p>}
+      {error && <p role="alert" style={{ ...errorStyle, whiteSpace: 'pre-line' }}>{error}</p>}
+      <button type="submit" disabled={!associationId || !delegateId || busy || (exception ? exceptionReason.trim().length < 10 : !selected.length)} style={primaryButtonStyle}>{busy ? 'جارٍ الإسناد…' : exception ? 'تأكيد الإسناد الاستثنائي' : `إسناد ${selected.length} مهمة بعد الاختيار`}</button>
+    </form>
+  </div>;
 }

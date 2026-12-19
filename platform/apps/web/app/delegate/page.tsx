@@ -2,159 +2,354 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import {
-  ApiClientError, DELIVERY_FAILURE_REASON_LABELS, DELIVERY_STATUS_LABELS, DEVICE_TYPE_LABELS,
-  apiFetch, confirmDelivery, confirmHandover, declineHandover, failDelivery, getDelivery, getDeliveryProofUrl,
-  logout, rescheduleDelivery, returnDelivery, updateBeneficiaryLocation,
-  type DeliveryFailureReason, type DeliveryMissionSummary, type DeliveryStatus,
-} from '../lib/api';
+import Image from 'next/image';
+import { CalendarDays, Check, ChevronDown, CircleHelp, ClipboardList, Clock3, ClockArrowUp, LocateFixed, LogOut, MapPin, Navigation, Package, Phone, Route, TriangleAlert } from 'lucide-react';
+import { ApiClientError, apiFetch, confirmHandover, getDelivery, getDeliveryProofUrl, logout, resumeDeferredDelivery, type DeliveryMissionSummary, type Paginated } from '../lib/api';
 import { useRoleGuard } from '../lib/use-role-guard';
-import { cardStyle, errorStyle, inputStyle, labelStyle, modalOverlayStyle, modalStyle, mutedStyle, primaryButtonStyle, secondaryButtonStyle } from '../lib/ui';
-import { buildGoogleMapsSegments, orderStopsNearestNeighbour, type RoutePoint } from './delegate-route';
 import { finishLogout } from '../lib/logout-flow';
+import { riyadhDate } from '../lib/business-date';
+import { buildGoogleMapsSegments, mapsDirections, mapsPin, orderScheduledStops, saudiWhatsAppNumber, validPoint, type RoutePoint } from './delegate-route';
+import { deviceLabel, initialDelegateLocale, locales, statusLabel, translate, type Locale, type Word } from './delegate-copy';
+import { MissionDialog, type DialogAction } from './mission-dialog';
+import { DelegateLanguagePicker, DelegateTour } from './delegate-tour';
+import styles from './delegate.module.css';
 
-type Tab = 'tasks' | 'route' | 'history';
-type MissionPage = { items: DeliveryMissionSummary[]; total: number; page: number; pageSize: number; totalPages: number };
+type Mission = DeliveryMissionSummary;
+type Tab = 'route' | 'tasks' | 'history';
+type Day = 'today' | 'tomorrow' | 'other';
+type Portal = { active: Paginated<Mission>; history: Paginated<Mission>; route?: { items: Mission[]; total: number; limit: number } };
+const tabs = [{ key: 'route', icon: Route }, { key: 'tasks', icon: ClipboardList }, { key: 'history', icon: ClockArrowUp }] as const;
+const pointFor = ({ beneficiary }: Mission) => validPoint(beneficiary.latitude, beneficiary.longitude);
+const routablePoint = (mission: Mission) => saudiWhatsAppNumber(mission.beneficiary.phone) ? pointFor(mission) : null;
+const localeStorage = 'alzad.delegate.locale';
+const tourStorage = 'alzad.delegate.tour.v5';
+type CardAction = DialogAction | 'accept' | 'resume';
+const actionExplanations: Partial<Record<CardAction, Word>> = {
+  deliver: 'tourDeliver', reschedule: 'tourReschedule', fail: 'tourFail', updatePin: 'tourPin',
+  accept: 'tourAccept', decline: 'tourDecline', resume: 'tourResume', return: 'tourReturn',
+};
+
 export default function DelegatePortalPage() {
-  const { user, loading } = useRoleGuard(['DELEGATE']);
+  const { user } = useRoleGuard(['DELEGATE']);
   const router = useRouter();
-  const [tab, setTab] = useState<Tab>('tasks');
-  const [missions, setMissions] = useState<DeliveryMissionSummary[] | null>(null);
-  const [history, setHistory] = useState<DeliveryMissionSummary[]>([]);
+  const [now, setNow] = useState(() => Date.now());
+  const businessDay = riyadhDate(new Date(now));
+  const [locale, setLocale] = useState<Locale>('ar');
+  const [localeReady, setLocaleReady] = useState(false);
+  const [tab, setTab] = useState<Tab>('route');
+  const [day, setDay] = useState<Day>('today');
+  const [otherDate, setOtherDate] = useState('');
   const [activePage, setActivePage] = useState(1);
-  const [activeTotal, setActiveTotal] = useState(0);
-  const [activeTotalPages, setActiveTotalPages] = useState(1);
   const [historyPage, setHistoryPage] = useState(1);
-  const [historyTotalPages, setHistoryTotalPages] = useState(1);
-  const [error, setError] = useState('');
-  const [logoutBusy, setLogoutBusy] = useState(false);
-  const [modal, setModal] = useState<{ type: 'deliver' | 'decline' | 'fail' | 'reschedule' | 'return' | 'location'; mission: DeliveryMissionSummary } | null>(null);
-  const [routeStart, setRouteStart] = useState<RoutePoint | undefined>();
+  const routeKey = day === 'other' ? otherDate : day;
+  const [data, setData] = useState<{ portal: Portal; routeKey: string; activePage: number; historyPage: number }>();
+  const [feedback, setFeedback] = useState<Word>();
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [busy, setBusy] = useState(false);
   const [locating, setLocating] = useState(false);
+  const [origin, setOrigin] = useState<RoutePoint>();
+  const [dialog, setDialog] = useState<{ action: DialogAction; mission: Mission }>();
+  const [tour, setTour] = useState(false);
+  const [offline, setOffline] = useState(false);
+  const request = useRef<AbortController | null>(null);
+  const initialTour = useRef(false);
+  const t = translate(locale);
+  const fmt = new Intl.NumberFormat(locales[locale], { maximumFractionDigits: 1 });
+  const formattedDate = new Intl.DateTimeFormat(locales[locale], {
+    weekday: 'short', day: 'numeric', month: 'short', year: 'numeric', timeZone: 'Asia/Riyadh',
+  });
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
+  useEffect(() => {
+    let saved = null;
+    try { saved = localStorage.getItem(localeStorage); } catch { /* private browser */ }
+    setLocale(initialDelegateLocale(saved, navigator.languages?.length ? navigator.languages : [navigator.language]));
+    setLocaleReady(true);
+  }, []);
+  useEffect(() => {
+    if (!user || !localeReady) return;
+    const root = document.documentElement;
+    const { dir, lang } = root;
+    root.dir = locale === 'en' ? 'ltr' : 'rtl';
+    root.lang = locale;
+    return () => { root.dir = dir; root.lang = lang; };
+  }, [locale, localeReady, user]);
 
   const load = useCallback(async () => {
-    setError('');
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
+    setLoadFailed(false);
     try {
-      const result = await apiFetch<{ active: MissionPage; history: MissionPage }>(`/deliveries/delegate-portal?activePage=${activePage}&historyPage=${historyPage}`);
-      setMissions(result.active.items);
-      setActiveTotal(result.active.total);
-      setActiveTotalPages(result.active.totalPages);
-      setHistory(result.history.items);
-      setHistoryTotalPages(result.history.totalPages);
-    } catch (caught) { setError(caught instanceof ApiClientError ? caught.message : 'تعذّر تحميل مهام المندوب.'); }
-  }, [activePage, historyPage]);
-  useEffect(() => { if (user) void load(); }, [user, load]);
+      const dateQuery = day === 'other' ? (routeKey ? `&routeDate=${encodeURIComponent(routeKey)}` : '') : `&routeDay=${day}`;
+      const portal = await apiFetch<Portal>(`/deliveries/delegate-portal?activePage=${activePage}&historyPage=${historyPage}&pageSize=12${dateQuery}`, { signal: controller.signal });
+      if (!controller.signal.aborted) setData({ portal, routeKey, activePage, historyPage });
+    } catch {
+      if (!controller.signal.aborted) setLoadFailed(true);
+    }
+  }, [activePage, historyPage, day, routeKey]);
 
-  const routeMissions = useMemo(() => {
-    const eligible = (missions ?? []).filter((mission) => mission.status === 'OUT_WITH_DELEGATE' && isTodayOrReady(mission.scheduledFor) && hasCoordinates(mission));
-    return orderStopsNearestNeighbour(eligible.map((mission) => ({ ...mission, latitude: mission.beneficiary.latitude!, longitude: mission.beneficiary.longitude! })), routeStart);
-  }, [missions, routeStart]);
-  const missingCoordinates = (missions ?? []).filter((mission) => mission.status === 'OUT_WITH_DELEGATE' && isTodayOrReady(mission.scheduledFor) && !hasCoordinates(mission));
-  const routeLinks = buildGoogleMapsSegments(routeMissions, routeStart);
+  useEffect(() => {
+    if (user) void load();
+    return () => request.current?.abort();
+  }, [user, load, businessDay]);
 
-  function useCurrentLocation() {
-    if (!navigator.geolocation) { setError('المتصفح لا يدعم تحديد الموقع الحالي. سيبدأ المسار من أول مهمة.'); return; }
+  useEffect(() => {
+    setOffline(!navigator.onLine);
+    function disconnected() { setOffline(true); }
+    function connected() { setOffline(false); if (user) void load(); }
+    window.addEventListener('offline', disconnected);
+    window.addEventListener('online', connected);
+    return () => { window.removeEventListener('offline', disconnected); window.removeEventListener('online', connected); };
+  }, [load, user]);
+
+  useEffect(() => {
+    if (!data || !localeReady || initialTour.current) return;
+    initialTour.current = true;
+    if (new URLSearchParams(window.location.search).get('tour') === '1') {
+      setTour(true);
+      return;
+    }
+    try { setTour(!localStorage.getItem(tourStorage)); } catch { setTour(true); }
+  }, [data, localeReady]);
+
+  const findCurrentLocation = useCallback((quiet = false) => {
+    if (!quiet) setFeedback(undefined);
+    if (!navigator.geolocation) {
+      if (!quiet) setFeedback('locationError');
+      return;
+    }
     setLocating(true);
-    navigator.geolocation.getCurrentPosition(
-      (position) => { setRouteStart({ latitude: position.coords.latitude, longitude: position.coords.longitude }); setLocating(false); },
-      () => { setError('تعذّر الوصول إلى موقعك. سيبدأ المسار من أول مهمة متاحة.'); setLocating(false); },
-      { enableHighAccuracy: true, timeout: 10_000 },
-    );
+    navigator.geolocation.getCurrentPosition(({ coords }) => {
+      setOrigin({ latitude: coords.latitude, longitude: coords.longitude });
+      setLocating(false);
+    }, () => {
+      setLocating(false);
+      if (!quiet) setFeedback('locationError');
+    }, { timeout: 8500, maximumAge: 60_000 });
+  }, []);
+
+  useEffect(() => {
+    if (!user || !navigator.permissions?.query) return;
+    let active = true;
+    void navigator.permissions.query({ name: 'geolocation' }).then(({ state }) => {
+      if (active && state === 'granted') findCurrentLocation(true);
+    }).catch(() => { /* The menu remains available if permission status cannot be read. */ });
+    return () => { active = false; };
+  }, [user, findCurrentLocation]);
+
+  const route = data?.routeKey === routeKey ? data.portal.route : undefined;
+  const routes = useMemo(() => {
+    const stops = route?.items ?? [];
+    const allPoints = stops.flatMap((mission) => {
+      const point = routablePoint(mission);
+      return point ? [{ mission, id: mission.id, scheduledFor: mission.appointmentKind === 'DAY_ONLY' ? null : mission.scheduledFor, ...point }] : [];
+    });
+    const ordered = orderScheduledStops(allPoints, origin ?? allPoints[0]);
+    return { ordered, missing: stops.filter((mission) => !routablePoint(mission)), readyCount: allPoints.length };
+  }, [route, origin]);
+  const tooMany = !!route && route.total > route.limit;
+  const links = tooMany ? [] : buildGoogleMapsSegments(routes.ordered, origin);
+  const pageData = data && (tab === 'tasks' && data.activePage === activePage ? data.portal.active : tab === 'history' && data.historyPage === historyPage ? data.portal.history : undefined);
+  const shownDay = day === 'other' && otherDate ? new Date(otherDate + 'T12:00:00+03:00') : new Date(now + (day === 'tomorrow' ? 86_400_000 : 0));
+
+  function closeTour() {
+    try { localStorage.setItem(tourStorage, 'seen'); } catch { /* private browser */ }
+    setTour(false);
   }
 
-  if (loading || !user) return null;
-  return <main className="delegate-shell" dir="rtl">
-    <header className="delegate-header"><div><span className="delegate-eyebrow">منصة الزاد الميدانية</span><h1>مرحبًا، {user.name}</h1><p>{activeTotal} مهمة تشغيلية</p></div><button style={secondaryButtonStyle} disabled={logoutBusy} onClick={async () => { setLogoutBusy(true); setError(''); const failure = await finishLogout(logout, () => router.push('/login')); if (failure) setError(failure); setLogoutBusy(false); }}>{logoutBusy ? 'جارٍ الخروج…' : 'خروج'}</button></header>
-    <nav className="delegate-tabs" aria-label="أقسام بوابة المندوب">
-      <TabButton active={tab === 'tasks'} onClick={() => setTab('tasks')}>مهامي</TabButton>
-      <TabButton active={tab === 'route'} onClick={() => setTab('route')}>مسار اليوم</TabButton>
-      <TabButton active={tab === 'history'} onClick={() => setTab('history')}>السجل</TabButton>
-    </nav>
-    {error && <p role="alert" style={errorStyle}>{error}</p>}
+  function changeLocale(value: Locale) {
+    setLocale(value);
+    try { localStorage.setItem(localeStorage, value); } catch { /* private browser */ }
+  }
+  async function run(action: () => Promise<unknown>) {
+    if (busy) return;
+    setBusy(true);
+    setFeedback(undefined);
+    try { await action(); setFeedback('success'); await load(); }
+    catch (error) { setFeedback(error instanceof ApiClientError && error.code === 'DELIVERY_INVALID_TRANSITION' ? 'stale' : 'error'); }
+    finally { setBusy(false); }
+  }
+  function card(mission: Mission, order?: number, actionsAllowed = true) {
+    return <MissionCard key={mission.id} {...{ mission, order, locale, busy, actionsAllowed, now }}
+      action={(action) => setDialog({ action, mission })}
+      accept={() => void run(() => confirmHandover(mission.id))} resume={() => void run(() => resumeDeferredDelivery(mission.id))}
+      showProof={tab === 'history' ? async () => {
+        try {
+          const detail = await getDelivery(mission.id);
+          const proof = detail.attempts.find((attempt) => attempt.hasProof);
+          if (!proof) { setFeedback('noProof'); return; }
+          const { url } = await getDeliveryProofUrl(proof.id);
+          window.open(url, '_blank', 'noopener,noreferrer');
+        } catch { setFeedback('error'); }
+      } : undefined} />;
+  }
 
-    {tab === 'tasks' && <><TasksView missions={missions ?? []} onAction={(type, mission) => setModal({ type, mission })} onReload={load} setError={setError} /><Pager page={activePage} totalPages={activeTotalPages} onChange={setActivePage} /></>}
-    {tab === 'route' && <section>
-      <div className="delegate-section-heading"><div><h2>مسار اليوم</h2><p>ترتيب حتمي بالأقرب فالأقرب للمهمات الجاهزة ذات الإحداثيات.</p></div><button style={secondaryButtonStyle} disabled={locating} onClick={useCurrentLocation}>{locating ? 'جارٍ تحديد الموقع…' : 'ابدأ من موقعي'}</button></div>
-      <div className="route-actions">{routeLinks.map((url, index) => <a key={url} className="route-link" href={url} target="_blank" rel="noreferrer">فتح المسار في خرائط Google{routeLinks.length > 1 ? ` — الجزء ${index + 1}` : ''}</a>)}</div>
-      {!routeMissions.length && <Empty text="لا توجد مهام جاهزة لمسار اليوم بإحداثيات مكتملة." />}
-      {routeMissions.map((mission, index) => <MissionCard key={mission.id} mission={mission} order={index + 1} />)}
-      {!!missingCoordinates.length && <div style={cardStyle}><h3>تحتاج تحديث الموقع</h3>{missingCoordinates.map((mission) => <button key={mission.id} style={secondaryButtonStyle} onClick={() => setModal({ type: 'location', mission })}>{mission.beneficiary.name} — تحديث الإحداثيات</button>)}</div>}
-      <Pager page={activePage} totalPages={activeTotalPages} onChange={setActivePage} />
+  if (!user || !localeReady) return <main className={styles.shell} aria-busy="true"><p role="status">{t('loading')}</p></main>;
+  return <main className={styles.shell} dir={locale === 'en' ? 'ltr' : 'rtl'} lang={locale}>
+    <header className={styles.top}>
+      <div className={styles.brand}><Image src="/brand/zadLogo.png" width={51} height={48} alt={t('brand')} priority /><span>{t('title')}<small><bdi>{user.name}</bdi></small></span></div>
+      <div className={styles.tools}>
+        <DelegateLanguagePicker locale={locale} onChange={changeLocale} />
+        <button className={styles.quiet} type="button" title={t('tour')} aria-label={t('tour')} onClick={() => { setTab('route'); setTour(true); }}><CircleHelp size={17} aria-hidden="true" /></button>
+        <button type="button" className={styles.quiet} title={t('logout')} aria-label={t('logout')} disabled={busy} onClick={async () => {
+          setBusy(true); const error = await finishLogout(logout, () => router.push('/login')); if (error) setFeedback('error'); setBusy(false);
+        }}><LogOut size={17} aria-hidden="true" /><span>{t('logout')}</span></button>
+      </div>
+    </header>
+    <nav className={styles.tabs} id="delegate-tabs" aria-label={t('title')}>{tabs.map(({ key, icon: Icon }) => <button key={key} type="button" aria-current={key === tab ? 'page' : undefined} onClick={() => { setTab(key); setFeedback(undefined); }}><Icon size={19} aria-hidden="true" />{t(key)}</button>)}</nav>
+    {offline && <p className={styles.feedback} role="status">{t('offline')}</p>}
+    {feedback && <div className={styles.feedback} role="status">{t(feedback)}</div>}
+    {loadFailed && <div className={styles.feedback} role="alert">{t('error')} <button type="button" className={styles.quiet} onClick={() => void load()}>{t('retry')}</button></div>}
+
+    {tab === 'route' && <>
+      <section className={styles.hero} aria-labelledby="routes-title">
+        <div className={styles.heroTop}><div className={styles.routeIntro}><h1 id="routes-title">{t('route')}</h1><span className={styles.date}><CalendarDays size={16} aria-hidden="true" /><bdi>{formattedDate.format(shownDay)}</bdi></span></div>
+          <div className={styles.day} id="delegate-days" role="group" aria-label={t('time')}>{(['today', 'tomorrow', 'other'] as const).map((value) => <button key={value} type="button" aria-pressed={day === value} onClick={() => { if (value === 'other' && !otherDate) setOtherDate(riyadhDate(new Date(now + 2 * 86_400_000))); setDay(value); }}>{t(value === 'other' ? 'otherDate' : value)}</button>)}</div>
+        </div>
+        {day === 'other' && <input className={styles.routeDate} aria-label={t('otherDate')} type="date" min={businessDay} value={otherDate} onChange={(event) => setOtherDate(event.target.value)} />}
+        <div className={styles.metrics}>
+          <div><span>{t('allStops')}</span><strong>{route ? fmt.format(route.total) : '—'}</strong></div>
+          <div><span>{t('deliveryReady')}</span><strong>{route ? fmt.format(routes.readyCount) : '—'}</strong></div>
+          <div><span>{t('needsFollowUp')}</span><strong>{route ? fmt.format(route.items.length - routes.readyCount) : '—'}</strong></div>
+        </div>
+      </section>
+      <section className={styles.routePanel} aria-labelledby="stops-title">
+        <div className={styles.routeControls}>
+          <div className={`${styles.sectionTop} ${styles.routeHeading}`}>
+            <h2 id="stops-title">{t('routeStops')}</h2>
+            <div className={styles.routeOpen}>
+              {links.length === 1 && <a className={styles.primary} data-tour-open-route href={links[0]} target="_blank" rel="noreferrer"><Route size={18} aria-hidden="true" />{t('openRoute')}</a>}
+              {links.length > 1 && <details className={styles.menu}>
+                <summary className={styles.primary} data-tour-open-route><Route size={18} aria-hidden="true" />{t('openRoute')}<ChevronDown size={16} aria-hidden="true" /></summary>
+                <div className={styles.menuItems} data-menu-content>{links.map((href, index) => <a key={href} href={href} target="_blank" rel="noreferrer">{t('leg')} {fmt.format(index + 1)}</a>)}</div>
+              </details>}
+            </div>
+          </div>
+          {routes.ordered.length > 1 && <button type="button" className={styles.quiet} disabled={locating} onClick={() => findCurrentLocation()}>
+            <LocateFixed size={17} aria-hidden="true" />{t(locating ? 'locating' : 'start')}{origin && <Check size={15} aria-hidden="true" />}
+          </button>}
+        </div>
+        <div className={styles.routeBody}>
+          <h3 className={styles.shipmentsTitle}>{t('shipments')}</h3>
+          {tooMany && <p role="alert" className={styles.feedback}>{t('routeLimit')}</p>}
+          {!route && !loadFailed && <p role="status" className={styles.empty}>{t('loading')}</p>}
+          {route && !routes.ordered.length && !routes.missing.length && <p className={styles.empty}>{t('noRoute')}</p>}
+          <div className={styles.cards}>{routes.ordered.map(({ mission }, index) => card(mission, index + 1))}</div>
+          {!!routes.missing.length && <div className={styles.missing}>
+            <h3><TriangleAlert size={17} aria-hidden="true" />{t('needsFollowUp')} <bdi>{fmt.format(routes.missing.length)}</bdi></h3>
+            <div className={styles.cards}>{routes.missing.map((mission) => card(mission))}</div>
+          </div>}
+        </div>
+      </section>
+    </>}
+
+    {tab !== 'route' && <section className={styles.listPanel} aria-labelledby="list-title">
+      <div className={styles.sectionTop}><h1 id="list-title">{t(tab === 'tasks' ? 'active' : 'history')}</h1>{pageData && <strong className={styles.count}>{fmt.format(pageData.total)}</strong>}</div>
+      {!pageData && !loadFailed && <p className={styles.empty} role="status">{t('loading')}</p>}
+      {pageData?.items.length === 0 && <p className={styles.empty}>{t(tab === 'history' ? 'noHistory' : 'noTasks')}</p>}
+      <div className={styles.cards}>{pageData?.items.map((mission) => card(mission, undefined, tab !== 'history'))}</div>
+      {pageData && pageData.totalPages > 1 && <div className={styles.pager}>
+        <button type="button" className={styles.quiet} disabled={pageData.page <= 1} onClick={() => (tab === 'tasks' ? setActivePage : setHistoryPage)(pageData.page - 1)}>{t('prev')}</button>
+        <span>{t('page')} <bdi>{fmt.format(pageData.page)} / {fmt.format(pageData.totalPages)}</bdi></span>
+        <button type="button" className={styles.quiet} disabled={pageData.page >= pageData.totalPages} onClick={() => (tab === 'tasks' ? setActivePage : setHistoryPage)(pageData.page + 1)}>{t('more')}</button>
+      </div>}
     </section>}
-    {tab === 'history' && <section><div className="delegate-section-heading"><div><h2>السجل</h2><p>التسليمات المغلقة والمرتجعات المكتملة.</p></div></div>{!history.length && <Empty text="لا يوجد سجل مكتمل بعد." />}{history.map((mission) => <MissionCard key={mission.id} mission={mission} onViewProof={() => void viewProof(mission, setError)} />)}<Pager page={historyPage} totalPages={historyTotalPages} onChange={setHistoryPage} /></section>}
-
-    {modal?.type === 'deliver' && <DeliveryModal mission={modal.mission} close={() => setModal(null)} done={async () => { setModal(null); await load(); }} />}
-    {modal?.type === 'decline' && <DeclineModal mission={modal.mission} close={() => setModal(null)} done={async () => { setModal(null); await load(); }} />}
-    {modal?.type === 'fail' && <FailureModal mission={modal.mission} close={() => setModal(null)} done={async () => { setModal(null); await load(); }} />}
-    {modal?.type === 'reschedule' && <RescheduleModal mission={modal.mission} close={() => setModal(null)} done={async () => { setModal(null); await load(); }} />}
-    {modal?.type === 'return' && <ReturnModal mission={modal.mission} close={() => setModal(null)} done={async () => { setModal(null); await load(); }} />}
-    {modal?.type === 'location' && <LocationModal mission={modal.mission} close={() => setModal(null)} done={async () => { setModal(null); await load(); }} />}
+    {dialog && <MissionDialog key={`${dialog.mission.id}:${dialog.action}`} {...dialog} locale={locale} close={() => setDialog(undefined)} done={async () => { setFeedback(dialog.action === 'fail' ? 'appointmentSaved' : 'success'); setDialog(undefined); await load(); }} />}
+    {tour && <DelegateTour locale={locale} onLocaleChange={changeLocale} close={closeTour} />}
   </main>;
 }
 
-function TasksView({ missions, onAction, onReload, setError }: { missions: DeliveryMissionSummary[]; onAction: (type: 'deliver' | 'decline' | 'fail' | 'reschedule' | 'return' | 'location', mission: DeliveryMissionSummary) => void; onReload: () => Promise<void>; setError: (message: string) => void }) {
-  const groups: Array<{ title: string; statuses: DeliveryStatus[] }> = [
-    { title: 'بانتظار استلام العهدة', statuses: ['PENDING_DELEGATE_ACKNOWLEDGEMENT'] },
-    { title: 'مهام اليوم / جاهزة للتنفيذ', statuses: ['OUT_WITH_DELEGATE'] },
-    { title: 'مؤجلة', statuses: ['DEFERRED'] },
-    { title: 'تعذّر ويحتاج إجراء', statuses: ['DELIVERY_FAILED'] },
-    { title: 'إرجاع بانتظار تأكيد الجمعية', statuses: ['PENDING_RETURN_APPROVAL'] },
-    { title: 'تسليم بانتظار الاعتمادات', statuses: ['PENDING_DELIVERY_APPROVAL'] },
-  ];
-  return <section>{groups.map((group) => {
-    const rows = missions.filter((mission) => group.statuses.includes(mission.status));
-    if (!rows.length) return null;
-    return <div key={group.title}><h2 className="delegate-group-title">{group.title}<span>{rows.length}</span></h2>{rows.map((mission) => <MissionCard key={mission.id} mission={mission} actions={<>
-      {mission.status === 'PENDING_DELEGATE_ACKNOWLEDGEMENT' && <><Action primary label="قبول المهمة واستلام العهدة" run={async () => { try { await confirmHandover(mission.id); await onReload(); } catch (error) { setError(readError(error)); } }} /><Action label="رفض المهمة" run={() => onAction('decline', mission)} /></>}
-      {mission.status === 'OUT_WITH_DELEGATE' && <><Action primary label="بدء / تأكيد التسليم" run={() => onAction('deliver', mission)} /><Action label="تعذّر التسليم" run={() => onAction('fail', mission)} /><Action label="تحديث الموقع" run={() => onAction('location', mission)} /></>}
-      {mission.status === 'DELIVERY_FAILED' && <><Action primary label="إعادة الجدولة" run={() => onAction('reschedule', mission)} /><Action label="إرجاع السلة" run={() => onAction('return', mission)} /></>}
-      {mission.status === 'DEFERRED' && <><span style={mutedStyle}>ستعود للمسار التشغيلي في موعدها المحدد.</span><Action label="إرجاع السلة" run={() => onAction('return', mission)} /></>}
-    </>} />)}</div>;
-  })}{!missions.length && <Empty text="لا توجد مهام تشغيلية الآن." />}</section>;
-}
+function MissionCard({ mission, locale, order, busy, actionsAllowed, now, action, accept, resume, showProof }: {
+  mission: Mission; locale: Locale; order?: number; busy: boolean; actionsAllowed: boolean; now: number;
+  action: (type: DialogAction) => void; accept: () => void; resume: () => void; showProof?: () => void;
+}) {
+  const t = translate(locale);
+  const { beneficiary, status } = mission;
+  const point = pointFor(mission);
+  const number = saudiWhatsAppNumber(beneficiary.phone);
+  const hasCustody = status === 'OUT_WITH_DELEGATE' || status === 'DELIVERY_FAILED' || status === 'DEFERRED';
+  const contact = hasCustody && actionsAllowed;
+  const needsFollowUp = (status === 'OUT_WITH_DELEGATE' || status === 'DEFERRED') && (!point || !number);
+  const scheduled = mission.scheduledFor ? new Date(mission.scheduledFor) : null;
+  const exact = !mission.appointmentKind || mission.appointmentKind === 'EXACT';
+  const dateLabel = scheduled && new Intl.DateTimeFormat(locales[locale], {
+    dateStyle: 'short', ...(exact ? { timeStyle: 'short', hour12: locale === 'ar' } : {}), timeZone: 'Asia/Riyadh',
+  }).format(scheduled);
+  const period = mission.appointmentKind === 'MORNING' ? t('morning') : mission.appointmentKind === 'EVENING' ? t('evening') : '';
+  const time = dateLabel ? [dateLabel, period || (exact ? '' : t('flexibleTime'))].filter(Boolean).join(' · ') : t('flexibleTime');
+  const fmt = new Intl.NumberFormat(locales[locale], { maximumFractionDigits: 1 });
+  const actions: CardAction[] = [];
+  if (actionsAllowed && status === 'PENDING_DELEGATE_ACKNOWLEDGEMENT') actions.push('accept', 'decline');
+  if (actionsAllowed && (status === 'OUT_WITH_DELEGATE' || status === 'DEFERRED')) actions.push('deliver');
+  if (contact) actions.push('reschedule');
+  if (actionsAllowed && (status === 'OUT_WITH_DELEGATE' || status === 'DEFERRED')) actions.push('fail');
+  if (contact) actions.push('updatePin');
+  if (actionsAllowed && status === 'DEFERRED') actions.push('resume');
+  if (actionsAllowed && (status === 'DELIVERY_FAILED' || status === 'DEFERRED')) actions.push('return');
 
-function MissionCard({ mission, actions, order, onViewProof }: { mission: DeliveryMissionSummary; actions?: React.ReactNode; order?: number; onViewProof?: () => void }) {
-  const beneficiary = mission.beneficiary; const digits = beneficiary.phone.replace(/\D/g, '');
-  const basket = beneficiary.needs.map((need) => DEVICE_TYPE_LABELS[need.deviceType]).join('، ');
-  return <article className="delegate-card"><div className="delegate-card-top">{order && <span className="route-order">{order}</span>}<div><strong>{beneficiary.name}</strong><p>{beneficiary.city}{beneficiary.district ? ` — ${beneficiary.district}` : ''}</p></div><span className="mission-status">{DELIVERY_STATUS_LABELS[mission.status]}</span></div>
-    <dl className="mission-facts"><div><dt>السلة المعتمدة</dt><dd>{basket || 'لا توجد احتياجات معتمدة'}</dd></div><div><dt>الموعد</dt><dd>{mission.scheduledFor ? new Intl.DateTimeFormat('ar-SA', { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(mission.scheduledFor)) : 'جاهزة دون موعد محدد'}</dd></div></dl>
-    <div className="button-row"><a style={secondaryButtonStyle} href={`tel:${digits}`}>اتصال</a><a style={secondaryButtonStyle} href={`https://wa.me/966${digits.replace(/^0/, '')}`} target="_blank" rel="noreferrer">واتساب</a>{hasCoordinates(mission) && <a style={secondaryButtonStyle} href={`https://www.google.com/maps/search/?api=1&query=${beneficiary.latitude},${beneficiary.longitude}`} target="_blank" rel="noreferrer">فتح الموقع</a>}{onViewProof && <button style={secondaryButtonStyle} onClick={onViewProof}>عرض الإثبات</button>}</div>
-    {actions && <div className="delegate-card-actions">{actions}</div>}
+  const pinLink = point && mapsPin(point);
+  const today = riyadhDate(new Date(now));
+  const visitToday = status !== 'DELIVERY_FAILED' && (!scheduled || riyadhDate(scheduled) <= today);
+  const pinReply = 'يرجى الرد بـ «الموقع صحيح» أو إرسال رابط الموقع الصحيح.';
+  const whatsAppDrafts = [
+    ...(pinLink && visitToday ? [{ label: 'comingToday' as const, explanation: 'tourComing' as const, body: ['السلام عليكم، معكم مندوب جمعية الزاد.', 'سأصل اليوم لتسليم أجهزتكم في الموقع التالي', pinLink, pinReply].join('\n') }] : []),
+    ...(pinLink ? [{ label: 'confirmPin' as const, explanation: 'tourConfirmPin' as const, body: ['السلام عليكم، معكم مندوب جمعية الزاد.', 'هل هذا هو موقع تسليم أجهزتكم؟', pinLink, pinReply].join('\n') }] : []),
+    { label: 'template' as const, explanation: 'tourTemplate' as const, body: 'السلام عليكم، معكم مندوب جمعية الزاد لتنسيق تسليم أجهزتكم.\nيرجى الرد باليوم والوقت المناسبين لكم.' },
+    { label: 'followUp' as const, explanation: 'tourFollowUp' as const, body: 'السلام عليكم، معكم مندوب جمعية الزاد. حاولت التواصل معكم لتسليم أجهزتكم.\nيرجى الرد باليوم والوقت المناسبين أو الاتصال بي للتنسيق.' },
+  ];
+  const supportPhone = mission.supportContact?.phone.replace(/[^\d+]/g, '');
+
+  return <article className={styles.card} aria-label={order === 1 ? t('nextStop') : undefined}>
+    {order === 1 && <div className={styles.nextStop}>{t('nextStop')}</div>}
+    <div className={styles.cardTop}>
+      <div className={styles.cardIdentity}>
+        {order && <span className={styles.order} aria-hidden="true">{fmt.format(order)}</span>}
+        <div className={styles.cardName}><h3><bdi>{beneficiary.name}</bdi></h3></div>
+      </div>
+      <div className={styles.cardMeta}>
+        <p className={styles.cardPlace}><MapPin size={15} aria-hidden="true" /><bdi>{[beneficiary.district, beneficiary.city].filter(Boolean).join(' · ')}</bdi></p>
+        <span className={styles.badge} data-tone={status === 'DELIVERY_FAILED' || needsFollowUp ? 'attention' : status === 'DELIVERY_CLOSED' || status === 'DELIVERED' ? 'good' : 'normal'}>{needsFollowUp ? t('needsFollowUp') : statusLabel(locale, status)}</span>
+      </div>
+    </div>
+    <div className={styles.facts}>
+      <span className={styles.appointmentFact}><Clock3 size={16} aria-hidden="true" /><bdi>{time}</bdi></span>
+      <span title={t('basket')}><Package size={16} aria-hidden="true" />{beneficiary.needs.length ? fmt.format(beneficiary.needs.length) : '—'}</span>
+    </div>
+    {actionsAllowed && <div className={styles.cardControls}>
+      {contact && <div className={styles.quickActions}>
+        {point && number && <a className={styles.primary} href={mapsDirections(point, [], undefined, true)} target="_blank" rel="noreferrer"><Navigation size={17} aria-hidden="true" />{t('navigation')}</a>}
+        {number && <a className={styles.quiet} href={'tel:+' + number}><Phone size={16} aria-hidden="true" />{t('call')}</a>}
+        {number && <details className={styles.menu}>
+          <summary className={styles.whatsappButton} data-tour-whatsapp><Image src="/brand/whatsapp.svg" alt="" width={17} height={17} unoptimized /><span>{t('whatsapp')}</span><ChevronDown size={14} aria-hidden="true" /></summary>
+          <div className={styles.menuItems} data-menu-content>{whatsAppDrafts.map(({ label, explanation, body }) => <a key={label} href={'https://wa.me/' + number + '?text=' + encodeURIComponent(body)} target="_blank" rel="noreferrer" onClick={(event) => { const menu = event.currentTarget.closest('details'); if (menu) menu.open = false; }}><span>{t(label)}</span><small className={styles.menuExplanation}>{t(explanation)}</small></a>)}</div>
+        </details>}
+      </div>}
+      {!!actions.length && <details className={styles.menu}>
+        <summary className={styles.statusSelect} data-tour-actions>{t('statusActions')}<ChevronDown size={16} aria-hidden="true" /></summary>
+        <div className={styles.menuItems} data-menu-content>{actions.map((item) => {
+          const explanation = actionExplanations[item];
+          return <button key={item} type="button" disabled={busy} onClick={(event) => {
+            const menu = event.currentTarget.closest('details');
+            if (menu) menu.open = false;
+            if (item === 'accept') accept();
+            else if (item === 'resume') resume();
+            else action(item);
+          }}><span>{t(item)}</span>{explanation && <small className={styles.menuExplanation}>{t(explanation)}</small>}</button>;
+        })}</div>
+      </details>}
+      {contact && (!point || !number) && <span className={styles.photoName}>{t(!point && !number ? 'addressAndPhoneMissing' : !number ? 'phoneMissingHint' : 'missing')}</span>}
+    </div>}
+    <details className={styles.details} data-tour-support={actionsAllowed && supportPhone ? true : undefined}><summary>{t('details')} <ChevronDown size={17} aria-hidden="true" /></summary>
+      <dl><div><dt>{t('basket')}</dt><dd>{beneficiary.needs.map((need) => deviceLabel(locale, need.deviceType)).join(locale === 'en' ? ', ' : '، ') || t('noBasket')}</dd></div>{mission.association?.name && <div><dt>{t('association')}</dt><dd><bdi>{mission.association.name}</bdi></dd></div>}</dl>
+      {actionsAllowed && supportPhone && <div className={styles.detailSupport}>
+        <a className={styles.quiet} href={'tel:' + supportPhone}><Phone size={16} aria-hidden="true" />{t('callSupport')}</a>
+        <small>{t(mission.supportContact?.source === 'association' ? 'supportAssociation' : 'supportAdmin')}</small>
+      </div>}
+      {showProof && <button className={styles.quiet} type="button" onClick={showProof}>{t('showProof')}</button>}
+    </details>
   </article>;
 }
-
-function DeliveryModal({ mission, close, done }: ModalProps) {
-  const [proof, setProof] = useState<File | null>(null); const [signature, setSignature] = useState<File | null>(null); const [pledged, setPledged] = useState(false); const [error, setError] = useState(''); const [busy, setBusy] = useState(false);
-  const missing = [!proof && 'صورة الإثبات', !signature && 'توقيع المستلم', !pledged && 'الإقرار'].filter(Boolean).join('، ');
-  return <Dialog title={`تأكيد التسليم — ${mission.beneficiary.name}`} close={close}><p style={mutedStyle}>يلزم إرفاق صورة واضحة للتسليم، وتوقيع المستلم، ثم تأكيد الإقرار. يتحقق الخادم من العناصر الثلاثة قبل قبول العملية.</p><label style={labelStyle}>صورة إثبات التسليم (إلزامية)<input style={inputStyle} type="file" accept="image/jpeg,image/png,image/webp" capture="environment" onChange={(event) => setProof(validateImage(event.target.files?.[0], setError))} /></label><SignatureInput onChange={setSignature} setError={setError} /><label className="check-row"><input type="checkbox" checked={pledged} onChange={(event) => setPledged(event.target.checked)} />أؤكد تسليم كامل السلة للمستفيد وصحة الإثبات والتوقيع.</label>{missing && <p role="status">يلزم استكمال: {missing}.</p>}{error && <p style={errorStyle}>{error}</p>}<button style={primaryButtonStyle} disabled={!!missing || busy} onClick={async () => { if (!proof || !signature || !pledged) return; setBusy(true); try { await confirmDelivery(mission.id, proof, signature, true); await done(); } catch (caught) { setError(readError(caught)); } finally { setBusy(false); } }}>إرسال للمراجعة والاعتماد</button></Dialog>;
-}
-
-function DeclineModal({ mission, close, done }: ModalProps) {
-  const [reason, setReason] = useState('');
-  const [error, setError] = useState('');
-  const [busy, setBusy] = useState(false);
-  return <Dialog title={`رفض المهمة — ${mission.beneficiary.name}`} close={close}>
-    <p style={mutedStyle}>لن تنتقل العهدة إليك. ستعود المهمة للجمعية لإسنادها إلى مندوب آخر، وتبقى الأجهزة في المستودع.</p>
-    <label style={labelStyle}>سبب الرفض<textarea style={{ ...inputStyle, minHeight: 90 }} maxLength={500} value={reason} onChange={(event) => setReason(event.target.value)} /></label>
-    {error && <p style={errorStyle}>{error}</p>}
-    <button style={primaryButtonStyle} disabled={!reason.trim() || busy} onClick={async () => { setBusy(true); try { await declineHandover(mission.id, reason); await done(); } catch (caught) { setError(readError(caught)); setBusy(false); } }}>{busy ? 'جارٍ الإرسال…' : 'تأكيد رفض المهمة'}</button>
-  </Dialog>;
-}
-
-function FailureModal({ mission, close, done }: ModalProps) { const [reason, setReason] = useState<DeliveryFailureReason | ''>(''); const [notes, setNotes] = useState(''); const [error, setError] = useState(''); return <Dialog title={`تعذّر التسليم — ${mission.beneficiary.name}`} close={close}><label style={labelStyle}>السبب<select style={inputStyle} value={reason} onChange={(event) => setReason(event.target.value as DeliveryFailureReason)}><option value="">اختر السبب</option>{Object.entries(DELIVERY_FAILURE_REASON_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label><label style={labelStyle}>ملاحظات<textarea style={{ ...inputStyle, minHeight: 90 }} value={notes} onChange={(event) => setNotes(event.target.value)} /></label>{error && <p style={errorStyle}>{error}</p>}<button style={primaryButtonStyle} disabled={!reason || (reason === 'RECEIPT_REFUSED' && !notes.trim())} onClick={async () => { try { await failDelivery(mission.id, reason as DeliveryFailureReason, notes || undefined); await done(); } catch (caught) { setError(readError(caught)); } }}>تسجيل التعذّر</button></Dialog>; }
-function RescheduleModal({ mission, close, done }: ModalProps) { const [reason, setReason] = useState(''); const [date, setDate] = useState(''); const [error, setError] = useState(''); const [minimumDate] = useState(() => new Date(Date.now() + 60_000).toISOString().slice(0, 16)); return <Dialog title="إعادة جدولة المهمة" close={close}><p>ستبقى السلة في عهدتك ولن تتحرك للمستودع.</p><label style={labelStyle}>سبب إعادة الجدولة<textarea style={{ ...inputStyle, minHeight: 80 }} value={reason} onChange={(event) => setReason(event.target.value)} /></label><label style={labelStyle}>موعد مستقبلي<input style={inputStyle} type="datetime-local" value={date} min={minimumDate} onChange={(event) => setDate(event.target.value)} /></label>{error && <p style={errorStyle}>{error}</p>}<button style={primaryButtonStyle} disabled={!reason.trim() || !date} onClick={async () => { try { await rescheduleDelivery(mission.id, reason, new Date(date).toISOString()); await done(); } catch (caught) { setError(readError(caught)); } }}>حفظ الموعد</button></Dialog>; }
-function ReturnModal({ mission, close, done }: ModalProps) { const [notes, setNotes] = useState(''); const [confirmed, setConfirmed] = useState(false); const [error, setError] = useState(''); return <Dialog title="طلب إرجاع السلة" close={close}><p>هذا طلب إرجاع فقط. تبقى العهدة والأجهزة معك حتى تؤكد الجمعية الاستلام الفعلي.</p><label style={labelStyle}>ملاحظات الإرجاع<textarea style={{ ...inputStyle, minHeight: 80 }} value={notes} onChange={(event) => setNotes(event.target.value)} /></label><label className="check-row"><input type="checkbox" checked={confirmed} onChange={(event) => setConfirmed(event.target.checked)} />أفهم أن العهدة لا تُغلق بهذا الطلب.</label>{error && <p style={errorStyle}>{error}</p>}<button style={primaryButtonStyle} disabled={!confirmed} onClick={async () => { try { await returnDelivery(mission.id, notes || undefined); await done(); } catch (caught) { setError(readError(caught)); } }}>إرسال طلب الإرجاع</button></Dialog>; }
-function LocationModal({ mission, close, done }: ModalProps) { const [lat, setLat] = useState(mission.beneficiary.latitude == null ? '' : String(mission.beneficiary.latitude)); const [lng, setLng] = useState(mission.beneficiary.longitude == null ? '' : String(mission.beneficiary.longitude)); const [error, setError] = useState(''); return <Dialog title="تحديث موقع المستفيد" close={close}><button style={secondaryButtonStyle} onClick={() => navigator.geolocation?.getCurrentPosition((position) => { setLat(String(position.coords.latitude)); setLng(String(position.coords.longitude)); }, () => setError('تعذر تحديد الموقع الحالي.'))}>استخدام موقعي الحالي</button><label style={labelStyle}>خط العرض<input style={inputStyle} inputMode="decimal" value={lat} onChange={(event) => setLat(event.target.value)} /></label><label style={labelStyle}>خط الطول<input style={inputStyle} inputMode="decimal" value={lng} onChange={(event) => setLng(event.target.value)} /></label>{error && <p style={errorStyle}>{error}</p>}<button style={primaryButtonStyle} disabled={!lat || !lng} onClick={async () => { try { await updateBeneficiaryLocation(mission.beneficiaryId, { lat: Number(lat), lng: Number(lng), locationSource: 'MANUAL' }); await done(); } catch (caught) { setError(readError(caught)); } }}>حفظ الموقع</button></Dialog>; }
-
-function SignatureInput({ onChange, setError }: { onChange: (file: File | null) => void; setError: (message: string) => void }) { const canvas = useRef<HTMLCanvasElement>(null); const drawing = useRef(false); function point(event: React.PointerEvent<HTMLCanvasElement>) { const element = canvas.current!; const rect = element.getBoundingClientRect(); return { x: (event.clientX - rect.left) * element.width / rect.width, y: (event.clientY - rect.top) * element.height / rect.height }; } return <label style={labelStyle}>توقيع المستلم الإلكتروني<canvas ref={canvas} className="signature-canvas" width={640} height={220} onPointerDown={(event) => { drawing.current = true; const p = point(event); const ctx = canvas.current!.getContext('2d')!; ctx.beginPath(); ctx.moveTo(p.x, p.y); event.currentTarget.setPointerCapture(event.pointerId); }} onPointerMove={(event) => { if (!drawing.current) return; const p = point(event); const ctx = canvas.current!.getContext('2d')!; ctx.lineWidth = 4; ctx.lineCap = 'round'; ctx.strokeStyle = '#24181c'; ctx.lineTo(p.x, p.y); ctx.stroke(); }} onPointerUp={() => { drawing.current = false; canvas.current?.toBlob((blob) => onChange(blob ? new File([blob], 'recipient-signature.png', { type: 'image/png' }) : null), 'image/png'); }} /><div className="button-row"><button type="button" style={secondaryButtonStyle} onClick={() => { canvas.current?.getContext('2d')?.clearRect(0, 0, 640, 220); onChange(null); }}>مسح التوقيع</button><span style={mutedStyle}>أو ارفع صورة توقيع آمنة:</span><input type="file" accept="image/jpeg,image/png,image/webp" onChange={(event) => onChange(validateImage(event.target.files?.[0], setError))} /></div></label>; }
-function Dialog({ title, close, children }: { title: string; close: () => void; children: React.ReactNode }) { return <div style={modalOverlayStyle} role="dialog" aria-modal="true"><div style={{ ...modalStyle, maxWidth: 560, display: 'grid', gap: 14, maxHeight: '92vh', overflow: 'auto' }}><div className="delegate-card-top"><h2>{title}</h2><button style={secondaryButtonStyle} onClick={close}>إغلاق</button></div>{children}</div></div>; }
-function Action({ label, run, primary }: { label: string; run: () => void | Promise<void>; primary?: boolean }) { return <button style={primary ? primaryButtonStyle : secondaryButtonStyle} onClick={() => void run()}>{label}</button>; }
-function TabButton({ active, onClick, children }: { active: boolean; onClick: () => void; children: React.ReactNode }) { return <button className={active ? 'active' : ''} aria-current={active ? 'page' : undefined} onClick={onClick}>{children}</button>; }
-function Empty({ text }: { text: string }) { return <div style={cardStyle}><p style={mutedStyle}>{text}</p></div>; }
-function Pager({ page, totalPages, onChange }: { page: number; totalPages: number; onChange: (page: number) => void }) { if (totalPages <= 1) return null; return <nav className="button-row" aria-label="صفحات المهام"><button style={secondaryButtonStyle} disabled={page <= 1} onClick={() => onChange(page - 1)}>السابق</button><span style={mutedStyle}>صفحة {page} من {totalPages}</span><button style={secondaryButtonStyle} disabled={page >= totalPages} onClick={() => onChange(page + 1)}>التالي</button></nav>; }
-type ModalProps = { mission: DeliveryMissionSummary; close: () => void; done: () => Promise<void> };
-function hasCoordinates(mission: DeliveryMissionSummary) { return mission.beneficiary.latitude != null && mission.beneficiary.longitude != null; }
-function isTodayOrReady(value: string | null) { if (!value) return true; return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Riyadh' }).format(new Date(value)) === new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Riyadh' }).format(new Date()); }
-async function viewProof(mission: DeliveryMissionSummary, setError: (message: string) => void) { try { const detail = await getDelivery(mission.id); const attempt = detail.attempts.find((item) => item.hasProof); if (!attempt) throw new Error('لا توجد صورة إثبات لهذه المهمة.'); const { url } = await getDeliveryProofUrl(attempt.id); window.open(url, '_blank', 'noopener,noreferrer'); } catch (error) { setError(readError(error)); } }
-function readError(error: unknown) { return error instanceof Error ? error.message : 'تعذر تنفيذ العملية.'; }
-function validateImage(file: File | undefined, setError: (message: string) => void) { if (!file) return null; if (file.size > 6 * 1024 * 1024) { setError('حجم الصورة يتجاوز 6 ميجابايت.'); return null; } if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) { setError('صيغة الصورة غير مدعومة.'); return null; } setError(''); return file; }

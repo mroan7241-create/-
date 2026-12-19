@@ -118,6 +118,7 @@ export const ADMIN_ROUTE_POLICIES: Readonly<Record<string, AdminPermission | 'se
   'GET /receipts': 'receipts.read', 'GET /receipts/:id': 'receipts.read',
   'GET /receipts/:id/evidence/:evidenceType': 'receipts.read',
   'POST /receipts': 'receipts.manage', 'POST /receipts/:id/send': 'receipts.manage',
+  'GET /deliveries/assignment-candidates': 'deliveries.manage',
   'GET /deliveries': 'deliveries.read', 'GET /deliveries/:id': 'deliveries.read',
   'GET /deliveries/attempts/:attemptId/proof': 'deliveries.read', 'GET /deliveries/attempts/:attemptId/signature': 'deliveries.read',
   'POST /deliveries/assign': 'deliveries.manage', 'POST /deliveries/:id/retry': 'deliveries.manage',

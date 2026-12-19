@@ -52,8 +52,8 @@ export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> 
  * نفس apiFetch لكن بحمولة multipart/form-data — لا نضبط Content-Type
  * يدويًا إطلاقًا (المتصفح يضبطه مع boundary الصحيح).
  */
-export async function apiUpload<T>(path: string, form: FormData): Promise<T> {
-  const res = await fetchWithNetworkFeedback(`${API_BASE}${path}`, { method: 'POST', credentials: 'include', body: form });
+export async function apiUpload<T>(path: string, form: FormData, signal?: AbortSignal): Promise<T> {
+  const res = await fetchWithNetworkFeedback(`${API_BASE}${path}`, { method: 'POST', credentials: 'include', body: form, signal });
   const body = await res.json().catch(() => null);
   if (!res.ok) {
     const err = body as ApiErrorBody | null;
@@ -878,18 +878,23 @@ export const DELIVERY_FAILURE_REASON_LABELS: Record<DeliveryFailureReason, strin
   RECEIPT_REFUSED: 'رفض الاستلام',
 };
 
+export type DeliveryAppointmentKind = 'EXACT' | 'DAY_ONLY' | 'MORNING' | 'EVENING';
+
 export interface DeliveryMissionSummary {
   id: string;
   publicCode: string;
   status: DeliveryStatus;
   assignedAt: string | null;
   scheduledFor: string | null;
+  appointmentKind?: DeliveryAppointmentKind | null;
+  supportContact?: { source: 'association' | 'admin'; phone: string };
   createdAt: string;
   beneficiaryId: string;
   associationId: string;
   delegateAccountId: string | null;
   beneficiary: { name: string; region: string; city: string; district: string | null; phone: string; latitude: number | null; longitude: number | null; needs: Array<{ deviceType: DeviceType }> };
   delegate: { name: string; phone: string | null } | null;
+  association?: { name: string };
 }
 
 export interface DeliveryAttemptSummary {
@@ -923,8 +928,25 @@ export function getDelivery(id: string): Promise<DeliveryMissionDetail> {
   return apiFetch(`/deliveries/${id}`);
 }
 
-export function assignDelegate(beneficiaryId: string, delegateId: string): Promise<{ ok: true; missionId: string }> {
-  return apiFetch(`/deliveries/assign`, { method: 'POST', body: JSON.stringify({ beneficiaryId, delegateId, opId: newOpId() }) });
+export interface DeliveryAssignmentCandidate {
+  id: string;
+  publicCode: string;
+  name: string;
+  city: string;
+  district: string | null;
+  devices: number;
+  hasLocation: boolean;
+  hasPhone: boolean;
+}
+
+export function listDeliveryAssignmentCandidates(associationId: string, page: number, search: string, signal?: AbortSignal) {
+  const query = new URLSearchParams({ associationId, page: String(page), pageSize: '12' });
+  if (search.trim()) query.set('search', search.trim());
+  return apiFetch<Paginated<DeliveryAssignmentCandidate>>(`/deliveries/assignment-candidates?${query}`, { signal });
+}
+
+export function assignDelegate(beneficiaryId: string, delegateId: string, opId = newOpId(), contactExceptionReason?: string): Promise<{ ok: true; missionId: string }> {
+  return apiFetch(`/deliveries/assign`, { method: 'POST', body: JSON.stringify({ beneficiaryId, delegateId, opId, contactExceptionReason }) });
 }
 
 export function confirmHandover(missionId: string): Promise<{ ok: true }> {
@@ -935,13 +957,13 @@ export function declineHandover(missionId: string, reason: string): Promise<{ ok
   return apiFetch(`/deliveries/${missionId}/decline-handover`, { method: 'POST', body: JSON.stringify({ reason, opId: newOpId() }) });
 }
 
-export function confirmDelivery(missionId: string, proofPhoto: File, recipientSignature: File, acknowledged: true): Promise<{ ok: true; attemptId: string }> {
+export function confirmDelivery(missionId: string, proofPhoto: File, recipientSignature: File, acknowledged: true, opId = newOpId()): Promise<{ ok: true; attemptId: string }> {
   const form = new FormData();
-  form.set('opId', newOpId());
+  form.set('opId', opId);
   form.set('acknowledgement', String(acknowledged));
   form.set('proofPhoto', proofPhoto);
   form.set('recipientSignature', recipientSignature);
-  return apiUpload(`/deliveries/${missionId}/confirm`, form);
+  return apiUpload(`/deliveries/${missionId}/confirm`, form, AbortSignal.timeout?.(45_000));
 }
 
 // PASS B workflow clients. Every mutation receives a fresh idempotency key;
@@ -979,7 +1001,8 @@ export function markNotificationRead(id: string) { return apiFetch(`/notificatio
 export function listSystemSettings(): Promise<Record<string, unknown>> { return apiFetch('/settings'); }
 export function saveSystemSetting(key: string, value: unknown) { return apiFetch('/settings', { method: 'PUT', body: JSON.stringify({ key, value }) }); }
 export function decideDelivery(missionId: string, stage: 'association' | 'zaad', decision: 'APPROVED' | 'RETURNED_FOR_FIX' | 'REJECTED', reason?: string) { return apiFetch(`/deliveries/${missionId}/${stage}-approval`, { method: 'POST', body: JSON.stringify({ decision, reason, opId: newOpId() }) }); }
-export function rescheduleDelivery(missionId: string, reason: string, scheduledFor: string) { return apiFetch(`/deliveries/${missionId}/reschedule`, { method: 'POST', body: JSON.stringify({ reason, scheduledFor, opId: newOpId() }) }); }
+export function resumeDeferredDelivery(missionId: string) { return apiFetch(`/deliveries/${missionId}/resume`, { method: 'POST', body: JSON.stringify({ opId: newOpId() }) }); }
+export function rescheduleDelivery(missionId: string, reason: string, scheduledFor: string, appointmentKind?: DeliveryAppointmentKind, opId = newOpId()) { return apiFetch(`/deliveries/${missionId}/reschedule`, { method: 'POST', body: JSON.stringify({ reason, scheduledFor, appointmentKind, opId }) }); }
 export function resumeDelivery(missionId: string) { return apiFetch(`/deliveries/${missionId}/resume`, { method: 'POST', body: JSON.stringify({ opId: newOpId() }) }); }
 export function confirmPhysicalReturn(missionId: string, condition: 'GOOD' | 'DAMAGED', notes: string) { return apiFetch(`/deliveries/${missionId}/confirm-return`, { method: 'POST', body: JSON.stringify({ condition, notes, opId: newOpId() }) }); }
 export function generateOrganizationClosure(participationId: string) { return apiFetch('/reports/closure/organization/generate', { method: 'POST', body: JSON.stringify({ participationId, opId: newOpId() }) }); }
@@ -1003,8 +1026,17 @@ export function resendApplicationRejection(id: string): Promise<{ ok: true; emai
 export function evaluateApplication(id: string, scores: { operationalReadiness: number; technicalCapability: number; previousExperience: number; integrityTransparency: number; participationCommitment: number; sustainabilityImpact: number }) { return apiFetch(`/association-applications/${id}/evaluation`, { method: 'POST', body: JSON.stringify({ ...scores, opId: newOpId() }) }); }
 export function previewApplicationSelection(): Promise<{ threshold: number | null; items: WorkflowRecord[] }> { return apiFetch('/association-applications/selection/preview', { method: 'POST' }); }
 
-export function failDelivery(missionId: string, failureReason: DeliveryFailureReason, notes?: string): Promise<{ ok: true; attemptId: string }> {
-  return apiFetch(`/deliveries/${missionId}/fail`, { method: 'POST', body: JSON.stringify({ failureReason, notes, opId: newOpId() }) });
+export type DeliveryRetrySource = 'RECIPIENT' | 'DELEGATE';
+
+export function failDelivery(missionId: string, input: {
+  failureReason: DeliveryFailureReason;
+  notes?: string;
+  scheduledFor: string;
+  appointmentKind: 'EXACT' | 'DAY_ONLY';
+  appointmentSource: DeliveryRetrySource;
+  opId: string;
+}): Promise<{ ok: true; attemptId: string }> {
+  return apiFetch(`/deliveries/${missionId}/fail`, { method: 'POST', body: JSON.stringify(input) });
 }
 
 export function retryDelivery(missionId: string): Promise<{ ok: true }> {
@@ -1047,6 +1079,10 @@ export function runAllocation(associationId: string): Promise<{ skipped: string 
 }
 
 /** BEN-016/017 — تعديل/تأكيد موقع مستفيد فقط (لا حقول أخرى) — متاح لِADMIN/ASSOCIATION/DELEGATE (الأخير لمستفيده المُسنَد حاليًا حصرًا). */
+export function previewDelegateDeliveryLocation(beneficiaryId: string, link: string): Promise<{ lat: number; lng: number }> {
+  return apiFetch(`/beneficiaries/${beneficiaryId}/location/preview-link`, { method: 'POST', body: JSON.stringify({ link }) });
+}
+
 export function updateBeneficiaryLocation(beneficiaryId: string, input: { lat: number; lng: number; locationSource?: string }): Promise<{ ok: true }> {
   return apiFetch(`/beneficiaries/${beneficiaryId}/location`, { method: 'PATCH', body: JSON.stringify({ ...input, opId: newOpId() }) });
 }

@@ -143,7 +143,7 @@ function AssignModal({ onClose, onDone }: { onClose: () => void; onDone: (messag
           <h2 style={{ fontSize: 19 }}>إسناد مندوب</h2>
           <button type="button" style={secondaryButtonStyle} onClick={onClose}>إغلاق</button>
         </div>
-        <p style={mutedStyle}>يظهر مستفيدوكم المعتمَدون فقط. الإسناد يتطلب اكتمال تخصيص كل احتياجاتهم أولًا.</p>
+        <p style={mutedStyle}>للإسناد، تأكد من تخصيص جميع أجهزة الأسرة وتسجيل رقم جوال صحيح للمستفيد.</p>
 
         <label style={labelStyle}>
           المستفيد

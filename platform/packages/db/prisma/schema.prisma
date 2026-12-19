@@ -222,6 +222,13 @@ enum DeliveryStatus {
   DELIVERY_CLOSED
 }
 
+enum DeliveryAppointmentKind {
+  EXACT
+  DAY_ONLY
+  MORNING
+  EVENING
+}
+
 enum DeliveryFailureReason {
   COULD_NOT_REACH
   NO_ANSWER
@@ -1299,6 +1306,8 @@ model DeliveryMission {
   status            DeliveryStatus  @default(NOT_STARTED)
   assignedAt        DateTime?       @map("assigned_at")
   scheduledFor      DateTime?       @map("scheduled_for")
+  appointmentKind   DeliveryAppointmentKind? @map("appointment_kind")
+  assignedByRole    AccountRole?     @map("assigned_by_role")
   returnCondition   ReturnCondition? @map("return_condition")
 
   createdAt         DateTime        @default(now()) @map("created_at")

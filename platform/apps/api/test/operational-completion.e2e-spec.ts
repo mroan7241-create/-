@@ -477,7 +477,7 @@ describe('closure and operational transaction serialization', () => {
     const escalationItem = await openEscalation(scope.ctx, EscalationSeverity.LOW);
     await prisma.projectParticipation.update({ where: { id: scope.participationId }, data: { status } });
     const beneficiaries = app.get(BeneficiariesService); const deliveries = app.get(DeliveriesService); const receipts = app.get(ReceiptsService); const inventory = app.get(InventoryService); const procurement = app.get(ProcurementService);
-    const payload = beneficiaryPayload({ associationId: scope.associationId, opId: op('create-beneficiary') });
+    const payload = { ...beneficiaryPayload({ associationId: scope.associationId, opId: op('create-beneficiary') }), needPriority: 2 };
     const updatePayload = { ...payload, deviceTypes: undefined, opId: op('update-beneficiary') };
     const evidence = { buffer: JPEG_1X1, declaredMimeType: 'image/jpeg' }; const signature = { buffer: PNG_1X1, declaredMimeType: 'image/png' };
     const operations: Array<() => Promise<unknown>> = [
@@ -494,7 +494,7 @@ describe('closure and operational transaction serialization', () => {
       () => deliveries.confirmHandover(scope.delegate, mission.id, op('handover')),
       () => deliveries.declineHandover(scope.delegate, mission.id, 'اختبار', op('decline')),
       () => deliveries.confirmDelivery(scope.delegate, mission.id, evidence, signature, op('confirm-delivery')),
-      () => deliveries.failDelivery(scope.delegate, mission.id, { failureReason: DeliveryFailureReason.NOT_FOUND, opId: op('fail-delivery') }),
+      () => deliveries.failDelivery(scope.delegate, mission.id, { failureReason: DeliveryFailureReason.NOT_FOUND, scheduledFor: new Date(Date.now() + 86400000).toISOString(), appointmentSource: 'DELEGATE', opId: op('fail-delivery') }),
       () => deliveries.retryDelivery(scope.delegate, mission.id, op('retry-delivery')),
       () => deliveries.approveDelivery(admin, mission.id, 'ZAAD', { decision: DeliveryApprovalDecision.APPROVED, opId: op('approve-delivery') }),
       () => deliveries.reschedule(scope.delegate, mission.id, { reason: 'اختبار', scheduledFor: new Date(Date.now() + 86400000).toISOString(), opId: op('reschedule') }),

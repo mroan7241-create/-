@@ -1,3 +1,4 @@
+import { hasAdminPermission } from '@alzad/shared';
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import {
@@ -12,7 +13,7 @@ import {
   DeviceAllocationStatus,
   DeviceMovementLocationType,
   DeliveryStatus,
-  DeliveryFailureReason,
+  DeliveryAppointmentKind,
   FileCategory,
   DeliveryApprovalDecision,
   DeliveryApprovalStage,
@@ -31,25 +32,13 @@ import { normalizePagination, toPaginatedResult, type PaginatedResult, type Pagi
 import { storageConfig } from '../../config/storage.config';
 import { ALLOCATION_TRIGGER_PORT, type AllocationTriggerPort } from '../allocation/allocation-trigger.port';
 import type { AuthContext } from '../auth/auth.types';
+import { adminAssociationScopeWhere, assertAdminAssociationScope, lockAdminApplicationScope } from '../auth/admin-route-permissions';
+import { normalizeSaudiPhone } from '../../common/validation/phone.util';
+import type { FailDeliveryDto } from './dto/delivery.dto';
 
 /**
- * ============================================================
- * DeliveriesService — NODE-6
- * ============================================================
- *
- * قرار تصميم موثَّق صراحةً (راجع PRODUCT_PARITY_MASTER.md §6 "قرارات"):
- * النظام القديم لم يبنِ أبدًا endpoint حقيقيًا لخطوة "استلام المندوب
- * الفعلي للجهاز" منفصلة عن "تعيين المندوب" — assignDelegate القديمة
- * توقفت عند "جاري التجهيز" فقط (راجع audit/01-legacy-auth.md، DEL-005
- * إلى DEL-011)، وaudit/05-legacy-ui-and-docs.md يؤكد صراحةً أن هذه
- * الفجوة كانت موجودة في Legacy نفسه ولم تُغلَق قط. بما أن الاحتياج
- * الحقيقي لهذه المنصة هو "المندوب يرى المهمة ويستطيع تأكيد/فشل التسليم"
- * (السلوك المُثبَت فعليًا في بوابة المندوب القديمة)، `assignDelegate` هنا
- * تنفّذ **الإسناد + التسليم الفعلي للمندوب في خطوة ذرّية واحدة**:
- * تُنشئ/تُحدِّث مهمة تسليم واحدة، تنقل الأجهزة المخصَّصة مباشرة إلى حالة
- * "مع المندوب"، وتضع كل احتياجات المستفيد المعتمدة على "خرج مع المندوب" —
- * تمامًا كما كانت ستظهر لأي مندوب في بوابته القديمة فور التعيين operationally،
- * دون اختراع خطوة وسيطة لم تكن موجودة في أي تجربة مستخدم فعلية.
+ * الإسناد يحجز احتياجات الأسرة الجاهزة. تنتقل العهدة إلى حساب المندوب
+ * عند تأكيد الاستلام الفعلي، وتبقى الجمعية الأصلية على المهمة والأجهزة.
  */
 @Injectable()
 export class DeliveriesService {
@@ -67,10 +56,12 @@ export class DeliveriesService {
   }
 
   // ================================================================
-  // assignDelegate — إسناد + تسليم فعلي للمندوب (خطوة واحدة، راجع التعليق أعلاه)
+  // assignDelegate — إسناد الشحنة قبل استلام المندوب للعهدة
   // ================================================================
-  async assignDelegate(ctx: AuthContext, input: { beneficiaryId: string; delegateId: string; opId: string }) {
+  async assignDelegate(ctx: AuthContext, input: { beneficiaryId: string; delegateId: string; opId: string; contactExceptionReason?: string }) {
     if (ctx.role !== AccountRole.ADMIN && ctx.role !== AccountRole.ASSOCIATION) throw authForbidden();
+    const exceptionReason = input.contactExceptionReason?.trim();
+    if (exceptionReason && (ctx.role !== AccountRole.ADMIN || ctx.adminFullAccess !== true)) throw authForbidden();
 
     const outcome = await prisma.$transaction(async (tx) => {
       const claim = await this.idempotency.claim<{ missionId: string }>(tx, ctx.accountId, 'delivery-assign', input.opId, input);
@@ -78,6 +69,10 @@ export class DeliveriesService {
 
       const scope = await tx.beneficiary.findUnique({ where: { id: input.beneficiaryId }, select: { associationId: true } });
       if (!scope || (ctx.role === AccountRole.ASSOCIATION && scope.associationId !== ctx.associationId)) throw new ApiError('BENEFICIARY_NOT_FOUND', 'المستفيد غير موجود', 404);
+      const actor = ctx.role === AccountRole.ADMIN && ctx.adminFullAccess !== true
+        ? await lockAdminApplicationScope(tx, ctx)
+        : ctx;
+      await assertAdminAssociationScope(actor, scope.associationId, tx);
       await lockParticipationForOperationalWrite(tx, scope.associationId);
       await tx.$queryRaw<{ id: string }[]>`SELECT id FROM beneficiaries WHERE id = ${input.beneficiaryId}::uuid FOR UPDATE`;
 
@@ -89,14 +84,22 @@ export class DeliveriesService {
       if (beneficiary.reviewStatus !== BeneficiaryReviewStatus.APPROVED) {
         throw new ApiError('DELIVERY_BENEFICIARY_NOT_APPROVED', 'المستفيد ليس معتمَدًا بعد', 409);
       }
+      const hasPhone = hasDeliveryPhone(beneficiary.phone);
+      if (!hasPhone && !exceptionReason) {
+        throw new ApiError('DELIVERY_PHONE_REQUIRED', 'أضف رقم جوال صحيحًا للمستفيد قبل إسناد الشحنة.', 409);
+      }
+      if (!hasPhone && exceptionReason && exceptionReason.length < 10) {
+        throw new ApiError('DELIVERY_CONTACT_EXCEPTION_INVALID', 'اكتب سبب الاستثناء وطريقة التنسيق مع الأسرة.', 400);
+      }
 
       const delegate = await tx.account.findUnique({ where: { id: input.delegateId } });
       if (!delegate || delegate.role !== AccountRole.DELEGATE || delegate.archivedAt) {
         throw new ApiError('DELEGATE_NOT_FOUND', 'المندوب غير موجود', 404);
       }
       if (delegate.status !== AccountStatus.ACTIVE) throw new ApiError('DELEGATE_INACTIVE', 'المندوب معطَّل حاليًا', 409);
-      if (delegate.associationId !== beneficiary.associationId) {
-        throw new ApiError('DELIVERY_ASSOCIATION_MISMATCH', 'المندوب لا ينتمي لجمعية المستفيد نفسها', 409);
+      const crossAssociation = delegate.associationId !== beneficiary.associationId;
+      if (crossAssociation && (actor.role !== AccountRole.ADMIN || actor.adminFullAccess !== true)) {
+        throw new ApiError('DELIVERY_ASSOCIATION_MISMATCH', 'إسناد مندوب من جمعية أخرى يتطلب صلاحية الإدارة الكاملة', 409);
       }
 
       const needs = await tx.beneficiaryNeed.findMany({
@@ -134,6 +137,7 @@ export class DeliveriesService {
                 delegateAccountId: delegate.id,
                 status: DeliveryStatus.PENDING_DELEGATE_ACKNOWLEDGEMENT,
                 assignedAt: new Date(),
+                assignedByRole: ctx.role,
               },
             })
           ).id;
@@ -141,7 +145,7 @@ export class DeliveriesService {
       if (existingMission) {
         await tx.deliveryMission.update({
           where: { id: existingMission.id },
-          data: { delegateAccountId: delegate.id, status: DeliveryStatus.PENDING_DELEGATE_ACKNOWLEDGEMENT, assignedAt: new Date() },
+          data: { delegateAccountId: delegate.id, status: DeliveryStatus.PENDING_DELEGATE_ACKNOWLEDGEMENT, assignedAt: new Date(), assignedByRole: ctx.role, scheduledFor: null, appointmentKind: null },
         });
       }
 
@@ -149,6 +153,13 @@ export class DeliveriesService {
         where: { id: { in: needs.map((n) => n.id) } },
         data: { fulfillmentStatus: NeedFulfillmentStatus.ASSIGNED_TO_DELEGATE_PENDING },
       });
+      if (!hasPhone) {
+        await tx.auditLog.create({ data: {
+          actorAccountId: ctx.accountId, actorRole: ctx.role, associationId: beneficiary.associationId,
+          action: 'DELIVERY_ASSIGN_CONTACT_EXCEPTION', entityType: 'delivery_missions', entityId: missionId,
+          metadata: { reason: exceptionReason!, delegateId: delegate.id },
+        } });
+      }
 
       const response = { missionId };
       await this.idempotency.complete(tx, ctx.accountId, 'delivery-assign', input.opId, response);
@@ -322,7 +333,7 @@ export class DeliveriesService {
 
         const mission = await tx.deliveryMission.findUnique({ where: { id: missionId } });
         if (!mission || mission.delegateAccountId !== ctx.accountId) throw new ApiError('DELIVERY_MISSION_NOT_FOUND', 'مهمة التسليم غير موجودة', 404);
-        if (mission.status !== DeliveryStatus.OUT_WITH_DELEGATE) {
+        if (mission.status !== DeliveryStatus.OUT_WITH_DELEGATE && mission.status !== DeliveryStatus.DEFERRED) {
           throw new ApiError('DELIVERY_INVALID_TRANSITION', `لا يمكن تأكيد التسليم من الحالة الحالية (${mission.status})`, 409);
         }
 
@@ -382,22 +393,36 @@ export class DeliveriesService {
   // ================================================================
   // updateDeliveryStatus (تسجيل فشل) — DEL-006
   // ================================================================
-  async failDelivery(ctx: AuthContext, missionId: string, input: { failureReason: DeliveryFailureReason; notes?: string; opId: string }) {
+  async failDelivery(ctx: AuthContext, missionId: string, input: FailDeliveryDto) {
     if (ctx.role !== AccountRole.DELEGATE) throw authForbidden();
 
-    const outcome = await prisma.$transaction(async (tx) => {
+    return prisma.$transaction(async (tx) => {
       const claim = await this.idempotency.claim<{ attemptId: string }>(tx, ctx.accountId, 'delivery-fail', input.opId, { missionId, ...input });
-      if (!claim.claimed) return { replayed: true as const, attemptId: claim.existingResponse!.attemptId };
+      if (!claim.claimed) return { ok: true as const, attemptId: claim.existingResponse!.attemptId };
       await this.lockParticipationForMissionWrite(tx, ctx, missionId);
 
       const mission = await tx.deliveryMission.findUnique({ where: { id: missionId } });
       if (!mission || mission.delegateAccountId !== ctx.accountId) throw new ApiError('DELIVERY_MISSION_NOT_FOUND', 'مهمة التسليم غير موجودة', 404);
-      if (mission.status !== DeliveryStatus.OUT_WITH_DELEGATE) {
+      if (mission.status !== DeliveryStatus.OUT_WITH_DELEGATE && mission.status !== DeliveryStatus.DEFERRED) {
         throw new ApiError('DELIVERY_INVALID_TRANSITION', `لا يمكن تسجيل تعذّر التسليم من الحالة الحالية (${mission.status})`, 409);
       }
 
-      // الأجهزة تبقى "مع المندوب" — لا تُعاد للمستودع تلقائيًا (DEL-006: نفس سلوك Legacy حرفيًا).
-      await tx.deliveryMission.update({ where: { id: mission.id }, data: { status: DeliveryStatus.DELIVERY_FAILED } });
+      const appointmentKind = input.appointmentKind ?? DeliveryAppointmentKind.EXACT;
+      const requested = new Date(input.scheduledFor);
+      const scheduledFor = appointmentKind === DeliveryAppointmentKind.DAY_ONLY ? riyadhDayStart(requested.getTime()) : requested;
+      const now = Date.now();
+      if (!Number.isFinite(scheduledFor.getTime()) ||
+        (appointmentKind === DeliveryAppointmentKind.DAY_ONLY ? scheduledFor < riyadhDayStart(now) : scheduledFor.getTime() <= now)) {
+        throw new ApiError('DELIVERY_RESCHEDULE_INVALID', 'اختر يومًا صالحًا للمحاولة القادمة.', 400);
+      }
+      if (input.appointmentSource !== 'RECIPIENT' && input.appointmentSource !== 'DELEGATE') {
+        throw new ApiError('DELIVERY_RETRY_SOURCE_REQUIRED', 'حدد هل الموعد متفق عليه مع المستفيد أم محاولة جديدة.', 400);
+      }
+
+      await tx.deliveryMission.update({
+        where: { id: mission.id },
+        data: { status: DeliveryStatus.DEFERRED, scheduledFor, appointmentKind },
+      });
       const attempt = await tx.deliveryAttempt.create({
         data: {
           publicCode: await this.publicCode.nextPublicCode(tx, 'DAT'),
@@ -406,15 +431,17 @@ export class DeliveriesService {
         },
       });
 
+      await tx.auditLog.create({
+        data: {
+          actorAccountId: ctx.accountId, actorRole: ctx.role, associationId: mission.associationId,
+          action: 'DELIVERY_FAILED', entityType: 'delivery_missions', entityId: mission.id,
+          metadata: { failureReason: input.failureReason, attemptId: attempt.id, scheduledFor: scheduledFor.toISOString(), appointmentKind, appointmentSource: input.appointmentSource },
+        },
+      });
       const response = { attemptId: attempt.id };
       await this.idempotency.complete(tx, ctx.accountId, 'delivery-fail', input.opId, response);
-      return { replayed: false as const, attemptId: attempt.id };
+      return { ok: true as const, ...response };
     });
-
-    if (!outcome.replayed) {
-      await this.audit.log(this.actor(ctx), 'DELIVERY_FAILED', 'delivery_missions', missionId, { failureReason: input.failureReason, attemptId: outcome.attemptId });
-    }
-    return { ok: true as const, attemptId: outcome.attemptId };
   }
 
   // ================================================================
@@ -481,19 +508,31 @@ export class DeliveriesService {
     });
   }
 
-  async reschedule(ctx: AuthContext, missionId: string, input: { reason: string; scheduledFor: string; opId: string }) {
-    const scheduledFor = new Date(input.scheduledFor); if (!input.reason?.trim() || Number.isNaN(scheduledFor.getTime()) || scheduledFor <= new Date()) throw new ApiError('DELIVERY_RESCHEDULE_INVALID', 'سبب وموعد مستقبلي صالح مطلوبان', 400);
-    return this.simpleMissionTransition(ctx, missionId, input.opId, DeliveryStatus.DELIVERY_FAILED, DeliveryStatus.DEFERRED, { scheduledFor }, 'DELIVERY_RESCHEDULED', { reason: input.reason.trim(), scheduledFor: scheduledFor.toISOString() });
+  async reschedule(ctx: AuthContext, missionId: string, input: { reason: string; scheduledFor: string; appointmentKind?: DeliveryAppointmentKind; opId: string }) {
+    const appointmentKind = input.appointmentKind ?? DeliveryAppointmentKind.EXACT;
+    const scheduledFor = new Date(input.scheduledFor);
+    if (!input.reason.trim() || !Number.isFinite(scheduledFor.getTime())) throw new ApiError('DELIVERY_RESCHEDULE_INVALID', 'حدد يومًا صالحًا للتسليم', 400);
+    const normalized = appointmentKind === DeliveryAppointmentKind.EXACT ? scheduledFor : new Date(riyadhDayStart(scheduledFor.getTime()).getTime() + (appointmentKind === DeliveryAppointmentKind.EVENING ? 12 * 3_600_000 : 0));
+    return this.simpleMissionTransition(ctx, missionId, input.opId, [DeliveryStatus.OUT_WITH_DELEGATE, DeliveryStatus.DELIVERY_FAILED, DeliveryStatus.DEFERRED], DeliveryStatus.DEFERRED,
+      { scheduledFor: normalized, appointmentKind }, 'DELIVERY_RESCHEDULED', { reason: input.reason.trim(), scheduledFor: normalized.toISOString(), appointmentKind }, () => {
+        const now = Date.now();
+        if (appointmentKind === DeliveryAppointmentKind.EXACT ? scheduledFor.getTime() <= now : normalized < riyadhDayStart(now)) {
+          throw new ApiError('DELIVERY_RESCHEDULE_INVALID', 'حدد موعدًا لم يمر', 400);
+        }
+      });
   }
 
-  resumeDeferred(ctx: AuthContext, missionId: string, opId: string) { return this.simpleMissionTransition(ctx, missionId, opId, DeliveryStatus.DEFERRED, DeliveryStatus.OUT_WITH_DELEGATE, { scheduledFor: null }, 'DELIVERY_RESUMED'); }
+  resumeDeferred(ctx: AuthContext, missionId: string, opId: string) {
+    return this.simpleMissionTransition(ctx, missionId, opId, [DeliveryStatus.DEFERRED], DeliveryStatus.OUT_WITH_DELEGATE, { scheduledFor: null, appointmentKind: null }, 'DELIVERY_RESUMED');
+  }
 
-  private async simpleMissionTransition(ctx: AuthContext, missionId: string, opId: string, from: DeliveryStatus, to: DeliveryStatus, data: Prisma.DeliveryMissionUpdateInput, action: string, metadata?: Prisma.InputJsonObject) {
+  private async simpleMissionTransition(ctx: AuthContext, missionId: string, opId: string, from: DeliveryStatus[], to: DeliveryStatus, data: Prisma.DeliveryMissionUpdateInput, action: string, metadata?: Prisma.InputJsonObject, validate?: () => void) {
     return prisma.$transaction(async (tx) => {
       const scope = `delivery-${action.toLowerCase()}`; const claim = await this.idempotency.claim<{ ok: true }>(tx, ctx.accountId, scope, opId, { missionId, to, metadata: metadata ?? null }); if (!claim.claimed) return claim.existingResponse!;
       await this.lockParticipationForMissionWrite(tx, ctx, missionId);
       const mission = await tx.deliveryMission.findUnique({ where: { id: missionId } }); if (!mission || (ctx.role === AccountRole.DELEGATE && mission.delegateAccountId !== ctx.accountId) || (ctx.role === AccountRole.ASSOCIATION && mission.associationId !== ctx.associationId)) throw new ApiError('DELIVERY_MISSION_NOT_FOUND', 'مهمة التسليم غير موجودة', 404);
-      if (mission.status !== from) throw new ApiError('DELIVERY_INVALID_TRANSITION', 'انتقال حالة التسليم غير مسموح', 409);
+      if (!from.includes(mission.status)) throw new ApiError('DELIVERY_INVALID_TRANSITION', 'انتقال حالة التسليم غير مسموح', 409);
+      validate?.();
       await tx.deliveryMission.update({ where: { id: missionId }, data: { ...data, status: to } }); await tx.auditLog.create({ data: { actorAccountId: ctx.accountId, actorRole: ctx.role, associationId: mission.associationId, action, entityType: 'delivery_missions', entityId: missionId, metadata } }); const response = { ok: true as const }; await this.idempotency.complete(tx, ctx.accountId, scope, opId, response); return response;
     });
   }
@@ -623,7 +662,12 @@ export class DeliveriesService {
       (ctx.role === AccountRole.ASSOCIATION && mission.associationId !== ctx.associationId)) {
       throw new ApiError('DELIVERY_MISSION_NOT_FOUND', 'مهمة التسليم غير موجودة', 404);
     }
+    const actor = ctx.role === AccountRole.ADMIN && ctx.adminFullAccess !== true
+      ? await lockAdminApplicationScope(tx, ctx)
+      : ctx;
+    await assertAdminAssociationScope(actor, mission.associationId, tx);
     await lockParticipationForOperationalWrite(tx, mission.associationId);
+    await tx.$queryRaw`SELECT id FROM delivery_missions WHERE id = ${id}::uuid FOR UPDATE`;
   }
 
   private async triggerAllocationAfterCommittedReturn(associationId: string, eventId: string | null) {
@@ -644,27 +688,59 @@ export class DeliveriesService {
   // ================================================================
   // listDeliveries — عزل الأدوار: DELEGATE مهامه فقط، ASSOCIATION جمعيتها فقط، ADMIN الكل
   // ================================================================
-  async delegatePortal(ctx: AuthContext, params: { activePage?: number; historyPage?: number; pageSize?: number }) {
+  async assignmentCandidates(ctx: AuthContext, params: PaginationParams & { associationId: string; search?: string }) {
+    if (ctx.role !== AccountRole.ADMIN || !hasAdminPermission(ctx.adminFullAccess, ctx.adminPermissions, 'beneficiaries.read')) throw authForbidden();
+    await assertAdminAssociationScope(ctx, params.associationId);
+    const { page, pageSize, skip, take } = normalizePagination(params);
+    const search = params.search?.trim();
+    const approved = { decisionStatus: NeedDecisionStatus.APPROVED };
+    const where: Prisma.BeneficiaryWhereInput = {
+      associationId: params.associationId,
+      archivedAt: null,
+      reviewStatus: BeneficiaryReviewStatus.APPROVED,
+      needs: {
+        some: approved,
+        none: { ...approved, fulfillmentStatus: { not: NeedFulfillmentStatus.AWAITING_DELEGATE_ASSIGNMENT } },
+      },
+      ...(search ? { OR: [
+        { name: { contains: search, mode: 'insensitive' } }, { publicCode: { contains: search, mode: 'insensitive' } },
+        { city: { contains: search, mode: 'insensitive' } }, { district: { contains: search, mode: 'insensitive' } },
+      ] } : {}),
+    };
+    const [items, total] = await prisma.$transaction([
+      prisma.beneficiary.findMany({
+        where, skip, take, orderBy: [{ city: 'asc' }, { district: 'asc' }, { publicCode: 'asc' }],
+        select: { id: true, publicCode: true, name: true, city: true, district: true, phone: true, latitude: true, longitude: true, _count: { select: { needs: { where: approved } } } },
+      }),
+      prisma.beneficiary.count({ where }),
+    ]);
+    return toPaginatedResult(items.map(({ _count, phone, latitude, longitude, ...row }) => ({
+      ...row, devices: _count.needs, hasPhone: hasDeliveryPhone(phone), hasLocation: latitude !== null && longitude !== null,
+    })), total, page, pageSize);
+  }
+
+  async delegatePortal(ctx: AuthContext, params: { activePage?: number; historyPage?: number; pageSize?: number; routeDay?: 'today' | 'tomorrow'; routeDate?: string }) {
     if (ctx.role !== AccountRole.DELEGATE) throw authForbidden();
     const activePagination = normalizePagination({ page: params.activePage, pageSize: params.pageSize });
     const historyPagination = normalizePagination({ page: params.historyPage, pageSize: params.pageSize });
     const historyStatuses: DeliveryStatus[] = [DeliveryStatus.DELIVERY_CLOSED, DeliveryStatus.DELIVERED, DeliveryStatus.RETURNED];
     const select = {
-      id: true, publicCode: true, status: true, assignedAt: true, scheduledFor: true, createdAt: true,
+      id: true, publicCode: true, status: true, assignedAt: true, scheduledFor: true, appointmentKind: true, assignedByRole: true, createdAt: true,
       beneficiaryId: true, associationId: true, delegateAccountId: true,
       beneficiary: { select: {
         name: true, region: true, city: true, district: true, phone: true, latitude: true, longitude: true,
         needs: { where: { decisionStatus: NeedDecisionStatus.APPROVED }, select: { deviceType: true }, orderBy: { createdAt: 'asc' as const } },
       } },
       delegate: { select: { name: true, phone: true } },
+      association: { select: { name: true, phones: true, participation: { select: { coordinatorPhone: true } } } },
     } satisfies Prisma.DeliveryMissionSelect;
     const activeWhere: Prisma.DeliveryMissionWhereInput = { delegateAccountId: ctx.accountId, status: { notIn: historyStatuses } };
     const historyWhere: Prisma.DeliveryMissionWhereInput = { delegateAccountId: ctx.accountId, status: { in: historyStatuses } };
-    const [activeItems, activeTotal, historyItems, historyTotal] = await prisma.$transaction([
+    const pages = prisma.$transaction([
       prisma.deliveryMission.findMany({
         where: activeWhere,
         select,
-        orderBy: { createdAt: 'desc' },
+        orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
         skip: activePagination.skip,
         take: activePagination.take,
       }),
@@ -672,16 +748,56 @@ export class DeliveriesService {
       prisma.deliveryMission.findMany({
         where: historyWhere,
         select,
-        orderBy: { createdAt: 'desc' },
+        orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
         skip: historyPagination.skip,
         take: historyPagination.take,
       }),
       prisma.deliveryMission.count({ where: historyWhere }),
     ]);
-    return {
-      active: toPaginatedResult(activeItems, activeTotal, activePagination.page, activePagination.pageSize),
-      history: toPaginatedResult(historyItems, historyTotal, historyPagination.page, historyPagination.pageSize),
+    const [pageData, route] = await Promise.all([pages, this.delegateRoute(ctx.accountId, params.routeDay, params.routeDate, select)]);
+    const [activeItems, activeTotal, historyItems, historyTotal] = pageData;
+    const items = [...activeItems, ...historyItems, ...(route?.items ?? [])];
+    const legacyIds = [...new Set(items.filter(row => !row.assignedByRole).map(row => row.id))];
+    const sources = legacyIds.length ? await prisma.auditLog.findMany({
+      where: { entityType: 'delivery_missions', entityId: { in: legacyIds }, action: 'DELIVERY_ASSIGNED' },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], distinct: ['entityId'],
+      select: { entityId: true, actorRole: true, createdAt: true },
+    }) : [];
+    const sourceByMission = new Map(sources.map(source => [source.entityId, source]));
+    const withSupport = ({ association, assignedByRole, ...row }: typeof activeItems[number]) => {
+      const oldSource = sourceByMission.get(row.id);
+      const role = assignedByRole ?? (oldSource && row.assignedAt && oldSource.createdAt >= row.assignedAt ? oldSource.actorRole : undefined);
+      const phone = role === AccountRole.ASSOCIATION ? [association.participation?.coordinatorPhone, ...association.phones].find(value => value && value.replace(/\D/g, '').length >= 9) : undefined;
+      return { ...row, association: { name: association.name }, supportContact: { source: phone ? 'association' : 'admin', phone: phone ?? '+966 53 449 4683' } };
     };
+    return {
+      ...(route ? { route: { ...route, items: route.items.map(withSupport) } } : {}),
+      active: toPaginatedResult(activeItems.map(withSupport), activeTotal, activePagination.page, activePagination.pageSize),
+      history: toPaginatedResult(historyItems.map(withSupport), historyTotal, historyPagination.page, historyPagination.pageSize),
+    };
+  }
+
+  private async delegateRoute<T extends Prisma.DeliveryMissionSelect>(accountId: string, day: 'today' | 'tomorrow' | undefined, date: string | undefined, select: T) {
+    if (!day && !date) return undefined;
+    // Riyadh remains UTC+03:00. Date windows use the project day, independent of the worker's timezone.
+    const dayMs = 86_400_000;
+    const today = riyadhDayStart(Date.now()).getTime();
+    const start = date ? new Date(date + 'T00:00:00+03:00') : new Date(today + (day === 'tomorrow' ? dayMs : 0));
+    const isToday = start.getTime() === today;
+    const end = new Date(start.getTime() + dayMs);
+    const limit = 200;
+    const where: Prisma.DeliveryMissionWhereInput = {
+      delegateAccountId: accountId,
+      OR: [
+        { status: { in: [DeliveryStatus.OUT_WITH_DELEGATE, DeliveryStatus.DEFERRED] }, scheduledFor: isToday ? { lt: end } : { gte: start, lt: end } },
+        ...(isToday ? [{ status: DeliveryStatus.OUT_WITH_DELEGATE, scheduledFor: null }] : []),
+      ],
+    };
+    const [items, total] = await prisma.$transaction([
+      prisma.deliveryMission.findMany({ where, select, orderBy: [{ scheduledFor: 'asc' }, { id: 'asc' }], take: limit }),
+      prisma.deliveryMission.count({ where }),
+    ]);
+    return { items, total, limit };
   }
 
   async listDeliveries(
@@ -692,8 +808,11 @@ export class DeliveriesService {
     const where: Prisma.DeliveryMissionWhereInput = {};
 
     if (ctx.role === AccountRole.DELEGATE) where.delegateAccountId = ctx.accountId;
-    else if (ctx.role === AccountRole.ASSOCIATION) where.associationId = ctx.associationId ?? undefined;
-    else {
+    else if (ctx.role === AccountRole.ASSOCIATION) {
+      if (!ctx.associationId) throw authForbidden();
+      where.associationId = ctx.associationId;
+    } else {
+      where.association = { is: adminAssociationScopeWhere(ctx) };
       if (params.associationId) where.associationId = params.associationId;
       if (params.delegateId) where.delegateAccountId = params.delegateId;
     }
@@ -738,6 +857,7 @@ export class DeliveriesService {
     if (!mission) throw new ApiError('DELIVERY_MISSION_NOT_FOUND', 'مهمة التسليم غير موجودة', 404);
     if (ctx.role === AccountRole.DELEGATE && mission.delegateAccountId !== ctx.accountId) throw new ApiError('DELIVERY_MISSION_NOT_FOUND', 'مهمة التسليم غير موجودة', 404);
     if (ctx.role === AccountRole.ASSOCIATION && ctx.associationId !== mission.associationId) throw new ApiError('DELIVERY_MISSION_NOT_FOUND', 'مهمة التسليم غير موجودة', 404);
+    await assertAdminAssociationScope(ctx, mission.associationId);
 
     return {
       ...mission,
@@ -753,6 +873,7 @@ export class DeliveriesService {
     if (!attempt || !attempt.proofFile) throw new ApiError('DELIVERY_PROOF_NOT_FOUND', 'لا توجد صورة إثبات لهذه المحاولة', 404);
     if (ctx.role === AccountRole.DELEGATE && attempt.delegateAccountId !== ctx.accountId) throw new ApiError('DELIVERY_PROOF_NOT_FOUND', 'لا توجد صورة إثبات لهذه المحاولة', 404);
     if (ctx.role === AccountRole.ASSOCIATION && ctx.associationId !== attempt.mission.associationId) throw new ApiError('DELIVERY_PROOF_NOT_FOUND', 'لا توجد صورة إثبات لهذه المحاولة', 404);
+    await assertAdminAssociationScope(ctx, attempt.mission.associationId);
 
     const url = await this.storage.getSignedGetUrl(attempt.proofFile.objectKey, storageConfig.licenseSignedUrlSeconds);
     await this.audit.log(this.actor(ctx), 'DELIVERY_PROOF_VIEWED', 'delivery_attempts', attemptId);
@@ -764,7 +885,22 @@ export class DeliveriesService {
     if (!attempt?.signatureFile || attempt.signatureFile.category !== FileCategory.DELIVERY_RECIPIENT_SIGNATURE) throw new ApiError('DELIVERY_SIGNATURE_NOT_FOUND', 'لا يوجد توقيع مستفيد لهذه المحاولة', 404);
     if (ctx.role === AccountRole.DELEGATE && attempt.delegateAccountId !== ctx.accountId) throw new ApiError('DELIVERY_SIGNATURE_NOT_FOUND', 'لا يوجد توقيع مستفيد لهذه المحاولة', 404);
     if (ctx.role === AccountRole.ASSOCIATION && ctx.associationId !== attempt.mission.associationId) throw new ApiError('DELIVERY_SIGNATURE_NOT_FOUND', 'لا يوجد توقيع مستفيد لهذه المحاولة', 404);
+    await assertAdminAssociationScope(ctx, attempt.mission.associationId);
     const url = await this.storage.getSignedGetUrl(attempt.signatureFile.objectKey, storageConfig.licenseSignedUrlSeconds);
     await this.audit.log(this.actor(ctx), 'DELIVERY_SIGNATURE_VIEWED', 'delivery_attempts', attemptId); return { url };
   }
+}
+
+function hasDeliveryPhone(phone: string) {
+  try {
+    normalizeSaudiPhone(phone);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function riyadhDayStart(timestamp: number) {
+  const offset = 3 * 3_600_000;
+  return new Date(Math.floor((timestamp + offset) / 86_400_000) * 86_400_000 - offset);
 }

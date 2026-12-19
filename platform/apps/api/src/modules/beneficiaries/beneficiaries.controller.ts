@@ -194,6 +194,12 @@ export class BeneficiariesController {
     return this.beneficiaries.updateBeneficiary(ctx, id, dto);
   }
 
+  @Post(':id/location/preview-link')
+  @Roles(AccountRole.DELEGATE)
+  async previewDelegateLocation(@CurrentUser() ctx: AuthContext, @Param('id', ParseUUIDPipe) id: string, @Body() dto: DeliveryLocationLinkDto) {
+    return this.beneficiaries.previewDelegateLocation(ctx, id, dto.link);
+  }
+
   @Patch(':id/location')
   @Roles(AccountRole.ADMIN, AccountRole.ASSOCIATION, AccountRole.DELEGATE)
   @ApiOperation({

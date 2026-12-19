@@ -7,7 +7,7 @@ import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import type { AuthContext } from '../auth/auth.types';
 import { RECEIPT_EVIDENCE_MAX_BYTES } from '../files/file-validation.util';
 import { DeliveriesService } from './deliveries.service';
-import { ApproveDeliveryDto, AssignDelegateDto, ConfirmDeliveryDto, ConfirmHandoverDto, ConfirmReturnDto, DeclineHandoverDto, DelegatePortalQueryDto, FailDeliveryDto, ListDeliveriesQueryDto, RescheduleDeliveryDto, RetryDeliveryDto, ReturnDeliveryDto } from './dto/delivery.dto';
+import { ApproveDeliveryDto, AssignDelegateDto, ConfirmDeliveryDto, ConfirmHandoverDto, ConfirmReturnDto, DeclineHandoverDto, DelegatePortalQueryDto, DeliveryAssignmentQueryDto, FailDeliveryDto, ListDeliveriesQueryDto, RescheduleDeliveryDto, RetryDeliveryDto, ReturnDeliveryDto } from './dto/delivery.dto';
 
 interface ConfirmFiles {
   proofPhoto?: Express.Multer.File[];
@@ -44,6 +44,13 @@ export class DeliveriesController {
   @ApiOperation({ summary: 'إسناد مندوب لمستفيد — يشترط اكتمال كل احتياجاته المعتمدة عبر التخصيص التلقائي أولًا' })
   async assign(@CurrentUser() ctx: AuthContext, @Body() dto: AssignDelegateDto) {
     return this.deliveries.assignDelegate(ctx, dto);
+  }
+
+  @Get('assignment-candidates')
+  @Roles(AccountRole.ADMIN)
+  @ApiOperation({ summary: 'المستفيدون الجاهزون للإسناد من جمعية محددة' })
+  assignmentCandidates(@CurrentUser() ctx: AuthContext, @Query() query: DeliveryAssignmentQueryDto) {
+    return this.deliveries.assignmentCandidates(ctx, query);
   }
 
   @Get(':id')

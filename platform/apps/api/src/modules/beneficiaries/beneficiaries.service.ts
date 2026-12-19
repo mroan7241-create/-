@@ -813,6 +813,15 @@ export class BeneficiariesService {
    * هذا المسار). المسار الوحيد المفتوح لدور DELEGATE في وحدة المستفيدين
    * كلها. مقفَل تمامًا لمستفيد اكتمل تسليمه.
    */
+  async previewDelegateLocation(ctx: AuthContext, id: string, link: string) {
+    if (ctx.role !== AccountRole.DELEGATE) throw authForbidden();
+    const beneficiary = await prisma.beneficiary.findFirst({ where: { id, archivedAt: null }, select: { associationId: true } });
+    if (!beneficiary) throw beneficiaryNotFound();
+    await this.assertLocationUpdatePermission(prisma, ctx, beneficiary.associationId, id);
+    try { return await resolveDeliveryPoint(link); }
+    catch { throw new ApiError('LOCATION_LINK_UNREADABLE', 'انسخ رابط مشاركة دبوس المنزل من خرائط Google وأعد المحاولة', 400); }
+  }
+
   async updateBeneficiaryLocation(ctx: AuthContext, id: string, input: { lat: number; lng: number; locationSource?: string; opId: string }, expected?: { scope: Prisma.BeneficiaryWhereInput; version: string | null; missingOnly: boolean }) {
     const outcome = await prisma.$transaction(async (tx) => {
       const claim = await this.idempotency.claim<{ ok: true }>(tx, ctx.accountId, 'beneficiary-location-update', input.opId, { id, lat: input.lat, lng: input.lng });
@@ -855,7 +864,7 @@ export class BeneficiariesService {
     if (ctx.role === AccountRole.ADMIN || ctx.role === AccountRole.ASSOCIATION) return;
 
     // DELEGATE: فقط مستفيد مُسنَد له حاليًا فعليًا (عهدة نشطة أو تعذّر قابل لإعادة المحاولة) — لا كشف عن وجود مستفيد لا يخصّه.
-    if (!mission || mission.delegateAccountId !== ctx.accountId || (mission.status !== 'OUT_WITH_DELEGATE' && mission.status !== 'DELIVERY_FAILED')) {
+    if (!mission || mission.delegateAccountId !== ctx.accountId || (mission.status !== 'OUT_WITH_DELEGATE' && mission.status !== 'DELIVERY_FAILED' && mission.status !== 'DEFERRED')) {
       throw beneficiaryNotFound();
     }
   }

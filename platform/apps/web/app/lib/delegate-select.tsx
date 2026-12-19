@@ -8,10 +8,11 @@ interface DelegateSelectProps {
   value: string;
   onChange: (delegateId: string, delegate: DelegateSummary | null) => void;
   associationId?: string;
+  showCode?: boolean;
 }
 
 /** نفس نمط AssociationSelect/BeneficiarySelect — نشط فقط (المندوب المعطَّل لا يظهر كخيار إسناد). */
-export function DelegateSelect({ value, onChange, associationId }: DelegateSelectProps) {
+export function DelegateSelect({ value, onChange, associationId, showCode }: DelegateSelectProps) {
   const [query, setQuery] = useState('');
   const [open, setOpen] = useState(false);
   const [options, setOptions] = useState<DelegateSummary[]>([]);
@@ -69,7 +70,7 @@ export function DelegateSelect({ value, onChange, associationId }: DelegateSelec
     <div style={{ position: 'relative' }}>
       <input
         style={inputStyle}
-        placeholder="ابحث باسم المندوب..."
+        placeholder={showCode ? 'ابحث باسم المندوب أو رقمه أو جواله' : 'ابحث باسم المندوب…'}
         value={query}
         onFocus={() => {
           setOpen(true);
@@ -83,9 +84,9 @@ export function DelegateSelect({ value, onChange, associationId }: DelegateSelec
           {error && <div style={{ ...errorStyle, padding: 8 }}>{error}</div>}
           {!loading && !error && options.length === 0 && <div style={{ ...mutedStyle, padding: 8 }}>لا مناديب نشطون</div>}
           {options.map((d) => (
-            <div key={d.id} style={{ padding: 8, cursor: 'pointer', borderBottom: '1px solid var(--line)' }} onClick={() => pick(d)}>
-              {d.name} — {d.phone ?? '—'}
-            </div>
+            <button key={d.id} type="button" style={{ display: 'block', width: '100%', padding: 8, cursor: 'pointer', border: 0, borderBottom: '1px solid var(--line)', background: 'transparent', color: 'inherit', textAlign: 'start' }} onClick={() => pick(d)}>
+              {d.name}{showCode ? ` · ${d.publicCode}` : ''} — {d.phone ?? '—'}
+            </button>
           ))}
         </div>
       )}
